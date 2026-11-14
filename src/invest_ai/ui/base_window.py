@@ -1086,19 +1086,23 @@ class InvestApp(ctk.CTk):
         tbl_divs_container = self._create_table_card(frame, height=160)
         tbl_divs_container.grid(row=6, column=0, sticky="nsew")
 
-        div_cols = ("data", "ticker", "qtd_cotas", "valor_cota", "total_pago")
+        div_cols = ("data", "ticker", "tipo_provento", "qtd_cotas", "valor_bruto", "irrf", "total_pago")
         self.tree_proventos_detalhe = ttk.Treeview(tbl_divs_container, columns=div_cols, show="headings", selectmode="browse", height=6)
         self.tree_proventos_detalhe.heading("data", text="Data / Mês")
         self.tree_proventos_detalhe.heading("ticker", text="Ativo / Cota")
+        self.tree_proventos_detalhe.heading("tipo_provento", text="Tipo")
         self.tree_proventos_detalhe.heading("qtd_cotas", text="Qtd Cotas")
-        self.tree_proventos_detalhe.heading("valor_cota", text="Provento / Cota")
-        self.tree_proventos_detalhe.heading("total_pago", text="Total Recebido")
+        self.tree_proventos_detalhe.heading("valor_bruto", text="Total Bruto")
+        self.tree_proventos_detalhe.heading("irrf", text="IRRF (15%)")
+        self.tree_proventos_detalhe.heading("total_pago", text="Líquido Recebido")
 
-        self.tree_proventos_detalhe.column("data", anchor="center", width=120, minwidth=110)
-        self.tree_proventos_detalhe.column("ticker", anchor="center", width=120, minwidth=110)
-        self.tree_proventos_detalhe.column("qtd_cotas", anchor="e", width=120, minwidth=110)
-        self.tree_proventos_detalhe.column("valor_cota", anchor="e", width=130, minwidth=110)
-        self.tree_proventos_detalhe.column("total_pago", anchor="e", width=140, minwidth=110)
+        self.tree_proventos_detalhe.column("data", anchor="center", width=105, minwidth=95)
+        self.tree_proventos_detalhe.column("ticker", anchor="center", width=100, minwidth=90)
+        self.tree_proventos_detalhe.column("tipo_provento", anchor="center", width=115, minwidth=100)
+        self.tree_proventos_detalhe.column("qtd_cotas", anchor="e", width=95, minwidth=85)
+        self.tree_proventos_detalhe.column("valor_bruto", anchor="e", width=115, minwidth=100)
+        self.tree_proventos_detalhe.column("irrf", anchor="e", width=105, minwidth=95)
+        self.tree_proventos_detalhe.column("total_pago", anchor="e", width=130, minwidth=110)
 
         self._attach_tree_scrollbars(tbl_divs_container, self.tree_proventos_detalhe)
         self._setup_tree_tags_and_context_menu(self.tree_proventos_detalhe, ticker_col_idx=1)
@@ -2072,12 +2076,27 @@ class InvestApp(ctk.CTk):
 
         for idx, p in enumerate(pagamentos_filtrados):
             zebra = "even" if idx % 2 == 0 else "odd"
+            tipo_raw = str(p.get("tipo_provento", "")).strip().lower()
+            if tipo_raw == "jcp":
+                tipo_label = "JCP (15% IR)"
+            elif tipo_raw == "rendimento":
+                tipo_label = "Rendimento"
+            else:
+                tipo_label = "Dividendo"
+
+            total_bruto = float(p.get("total_bruto", p.get("total", 0.0)) or 0.0)
+            total_irrf = float(p.get("total_irrf", 0.0) or 0.0)
+            total_liquido = float(p.get("total_liquido", p.get("total", 0.0)) or 0.0)
+            str_irrf = f"-R$ {total_irrf:.2f}" if total_irrf > 0.0001 else "Isento"
+
             self.tree_proventos_detalhe.insert("", "end", values=(
                 p["data"],
                 p["ticker"],
+                tipo_label,
                 f"{p['qtd']:g}",
-                f"R$ {p['unit']:.4f}",
-                f"R$ {p['total']:.2f}"
+                f"R$ {total_bruto:.2f}",
+                str_irrf,
+                f"R$ {total_liquido:.2f}",
             ), tags=(zebra, "profit"))
 
         meses_ordenados = sorted(stats_filtradas.items(), key=lambda x: x[1]["timestamp"], reverse=True)
@@ -2181,7 +2200,7 @@ class InvestApp(ctk.CTk):
         todos_pagamentos, _ = self._last_dividends_calc
         for p in todos_pagamentos:
             ticker_atual = _resolver_destino(str(p.get("ticker", "")))
-            totais[ticker_atual] = totais.get(ticker_atual, 0.0) + float(p.get("total", 0.0) or 0.0)
+            totais[ticker_atual] = totais.get(ticker_atual, 0.0) + float(p.get("total_liquido", p.get("total", 0.0)) or 0.0)
         return totais
 
     def _update_rentabilidade_view(self):

@@ -16,6 +16,10 @@ from invest_ai.agent.tools import (
     resumir_maiores_pagadores,
 )
 from invest_ai.agent.agent import criar_agente_assistente
+from invest_ai.services.dividends_service import (
+    calculate_historical_dividends,
+    normalizar_evento_provento,
+)
 
 
 @pytest.fixture
@@ -290,3 +294,217 @@ def test_calcular_yield_on_cost_preco_medio_zero(mock_dividends_run_ctx):
 
     res = calcular_yield_on_cost(mock_dividends_run_ctx, ticker="BONUS3")
     assert "zero ou não foi computado" in res
+
+
+def test_calculo_historico_proventos_diferencia_dividendo_e_jcp():
+    """
+    Valida cálculo bruto, IRRF de 15% e valor líquido para JCP vs. Dividendo isento vs. Rendimento de FII,
+    incluindo o caso real de ITUB4 (R$ 0,20 bruto -> R$ 0,03 IRRF -> R$ 0,17 líquido).
+    """
+    txs = [
+        Transaction(data="2026-01-05", ticker="ITUB4", tipo_ativo="ação", operacao="compra", quantidade=10.0, valor_unitario=30.0),
+        Transaction(data="2026-01-05", ticker="PETR4", tipo_ativo="ação", operacao="compra", quantidade=10.0, valor_unitario=35.0),
+        Transaction(data="2026-01-05", ticker="MXRF11", tipo_ativo="fii", operacao="compra", quantidade=10.0, valor_unitario=10.0),
+    ]
+    divs = {
+        "ITUB4": [
+            {
+                "ticker": "ITUB4",
+                "data": "01/12/2026",
+                "mes_ano": "12/2026",
+                "dt": datetime(2026, 12, 1),
+                "timestamp": int(datetime(2026, 12, 1).timestamp()),
+                "amount": 0.02,  # 10 cotas * 0.02 = R$ 0,20 bruto
+                "tipo_provento": "jcp",
+                "cnpj_fonte": "60.872.504/0001-23",
+                "empresa_fonte": "ITAU UNIBANCO HOLDING S.A.",
+            }
+        ],
+        "PETR4": [
+            {
+                "ticker": "PETR4",
+                "data": "05/12/2026",
+                "mes_ano": "12/2026",
+                "dt": datetime(2026, 12, 5),
+                "timestamp": int(datetime(2026, 12, 5).timestamp()),
+                "amount": 1.00,
+                "tipo_provento": "dividendo",
+            }
+        ],
+        "MXRF11": [
+            {
+                "ticker": "MXRF11",
+                "data": "15/12/2026",
+                "mes_ano": "12/2026",
+                "dt": datetime(2026, 12, 15),
+                "timestamp": int(datetime(2026, 12, 15).timestamp()),
+                "amount": 0.10,
+                "tipo_provento": "rendimento",
+            }
+        ],
+    }
+
+    payments, stats = calculate_historical_dividends(txs, divs)
+    by_tkr = {p["ticker"]: p for p in payments}
+
+    # ITUB4 (JCP): bruto 0.20, IRRF 15% = 0.03, líquido = 0.17
+    itub = by_tkr["ITUB4"]
+    assert itub["tipo_provento"] == "jcp"
+    assert itub["aliquota_irrf"] == pytest.approx(0.15)
+    assert itub["total_bruto"] == pytest.approx(0.20)
+    assert itub["total_irrf"] == pytest.approx(0.03)
+    assert itub["total_liquido"] == pytest.approx(0.17)
+    assert itub["total"] == pytest.approx(0.17)
+
+    # PETR4 (Dividendo): isento
+    petr = by_tkr["PETR4"]
+    assert petr["tipo_provento"] == "dividendo"
+    assert petr["total_bruto"] == pytest.approx(10.00)
+    assert petr["total_irrf"] == pytest.approx(0.0)
+    assert petr["total_liquido"] == pytest.approx(10.00)
+
+    # MXRF11 (Rendimento FII): isento
+    mxrf = by_tkr["MXRF11"]
+    assert mxrf["tipo_provento"] == "rendimento"
+    assert mxrf["total_irrf"] == pytest.approx(0.0)
+    assert mxrf["total_liquido"] == pytest.approx(1.00)
+
+    # Estatística mensal consolida bruto, IRRF e líquido (10.00 + 1.00 + 0.17 = 11.17)
+    st_dez = stats["12/2026"]
+    assert st_dez["total_bruto"] == pytest.approx(11.20)
+    assert st_dez["total_irrf"] == pytest.approx(0.03)
+    assert st_dez["total_liquido"] == pytest.approx(11.17)
+    assert st_dez["total"] == pytest.approx(11.17)
+
+
+def test_normalizar_evento_provento_fallback_e_idempotencia():
+    """Garante fallback seguro sem rótulo externo e idempotência sem dupla tributação."""
+    ev_acao = normalizar_evento_provento({"amount": 1.00}, ticker_fallback="BBAS3")
+    assert ev_acao["tipo_provento"] == "dividendo"
+    assert ev_acao["aliquota_irrf"] == 0.0
+    assert ev_acao["valor_liquido"] == pytest.approx(1.00)
+
+    ev_fii = normalizar_evento_provento({"amount": 0.85}, ticker_fallback="HGLG11")
+    assert ev_fii["tipo_provento"] == "rendimento"
+    assert ev_fii["aliquota_irrf"] == 0.0
+    assert ev_fii["valor_liquido"] == pytest.approx(0.85)
+
+    ev_jcp_1 = normalizar_evento_provento({"amount": 0.20, "label": "JRS CAP PROPRIO"}, ticker_fallback="ITUB4")
+    assert ev_jcp_1["tipo_provento"] == "jcp"
+    assert ev_jcp_1["valor_bruto"] == pytest.approx(0.20)
+    assert ev_jcp_1["irrf"] == pytest.approx(0.03)
+    assert ev_jcp_1["valor_liquido"] == pytest.approx(0.17)
+
+    # Chamar novamente não deve abater outros 15% sobre R$ 0,17
+    ev_jcp_2 = normalizar_evento_provento(ev_jcp_1, ticker_fallback="ITUB4")
+    assert ev_jcp_2["valor_bruto"] == pytest.approx(0.20)
+    assert ev_jcp_2["irrf"] == pytest.approx(0.03)
+    assert ev_jcp_2["valor_liquido"] == pytest.approx(0.17)
+    assert ev_jcp_2["amount"] == pytest.approx(0.17)
+
+
+def test_get_dividends_for_ticker_classifica_jcp_b3_e_fallback_offline(monkeypatch):
+    """
+    Valida offline que get_dividends_for_ticker casa eventos do Yahoo Finance com
+    os metadados públicos da B3 (JCP vs. Dividendo + CNPJ formatado) e cai no fallback
+    seguro caso a B3 falhe.
+    """
+    import json
+    from invest_ai.services import dividends_service
+
+    dividends_service._B3_CORPORATE_CACHE.clear()
+
+    ts_jcp = int(datetime(2026, 11, 3).timestamp())
+    ts_div = int(datetime(2026, 9, 15).timestamp())
+
+    yahoo_payload = {
+        "chart": {
+            "result": [
+                {
+                    "events": {
+                        "dividends": {
+                            str(ts_jcp): {"amount": 0.20},
+                            str(ts_div): {"amount": 0.50},
+                        }
+                    }
+                }
+            ]
+        }
+    }
+    b3_initial_payload = {
+        "results": [
+            {
+                "issuingCompany": "ITUB",
+                "companyName": "ITAU UNIBANCO HOLDING S.A.",
+                "tradingName": "ITAUUNIBANCO",
+                "cnpj": "60872504000123",
+            }
+        ]
+    }
+    b3_supp_payload = [
+        {
+            "cashDividends": [
+                {"lastDatePrior": "30/10/2026", "rate": "0,200000", "label": "JRS CAP PROPRIO"},
+                {"lastDatePrior": "14/09/2026", "rate": "0,500000", "label": "DIVIDENDO"},
+            ]
+        }
+    ]
+    b3_cash_payload = {"results": []}
+
+    class FakeResp:
+        def __init__(self, data):
+            self._raw = json.dumps(data).encode("utf-8")
+
+        def read(self):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen_com_b3(req, timeout=6):
+        url = req.full_url
+        if "query1.finance.yahoo.com" in url:
+            return FakeResp(yahoo_payload)
+        if "GetInitialCompanies" in url:
+            return FakeResp(b3_initial_payload)
+        if "GetListedSupplementCompany" in url:
+            return FakeResp(b3_supp_payload)
+        if "GetListedCashDividends" in url:
+            return FakeResp(b3_cash_payload)
+        raise AssertionError(f"URL inesperada: {url}")
+
+    monkeypatch.setattr(dividends_service.urllib.request, "urlopen", fake_urlopen_com_b3)
+    eventos = dividends_service.get_dividends_for_ticker("ITUB4")
+    assert len(eventos) == 2
+
+    ev_jcp = next(e for e in eventos if e["timestamp"] == ts_jcp)
+    assert ev_jcp["tipo_provento"] == "jcp"
+    assert ev_jcp["valor_bruto"] == pytest.approx(0.20)
+    assert ev_jcp["irrf"] == pytest.approx(0.03)
+    assert ev_jcp["valor_liquido"] == pytest.approx(0.17)
+    assert ev_jcp["amount"] == pytest.approx(0.17)
+    assert ev_jcp["cnpj_fonte"] == "60.872.504/0001-23"
+    assert ev_jcp["empresa_fonte"] == "ITAU UNIBANCO HOLDING S.A."
+
+    ev_div = next(e for e in eventos if e["timestamp"] == ts_div)
+    assert ev_div["tipo_provento"] == "dividendo"
+    assert ev_div["valor_bruto"] == pytest.approx(0.50)
+    assert ev_div["irrf"] == pytest.approx(0.0)
+    assert ev_div["valor_liquido"] == pytest.approx(0.50)
+
+    # Agora testa fallback offline quando a B3 falha
+    dividends_service._B3_CORPORATE_CACHE.clear()
+
+    def fake_urlopen_b3_offline(req, timeout=6):
+        if "query1.finance.yahoo.com" in req.full_url:
+            return FakeResp(yahoo_payload)
+        raise OSError("B3 offline")
+
+    monkeypatch.setattr(dividends_service.urllib.request, "urlopen", fake_urlopen_b3_offline)
+    eventos_fallback = dividends_service.get_dividends_for_ticker("ITUB4")
+    assert len(eventos_fallback) == 2
+    assert all(e["tipo_provento"] == "dividendo" for e in eventos_fallback)
+    assert all(e["irrf"] == 0.0 for e in eventos_fallback)

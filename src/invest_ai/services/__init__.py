@@ -17,9 +17,11 @@ from invest_ai.services.excel_handler import (
 )
 from invest_ai.services.quotes_service import get_single_quote, fetch_all_quotes
 from invest_ai.services.dividends_service import (
+    ALIQUOTA_IRRF_JCP,
     get_dividends_for_ticker,
     fetch_all_dividends,
     calculate_historical_dividends,
+    normalizar_evento_provento,
 )
 
 __all__ = [
@@ -36,7 +38,9 @@ __all__ = [
     "record_paid_darf",
     "get_single_quote",
     "fetch_all_quotes",
+    "ALIQUOTA_IRRF_JCP",
     "get_dividends_for_ticker",
     "fetch_all_dividends",
     "calculate_historical_dividends",
+    "normalizar_evento_provento",
 ]

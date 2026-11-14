@@ -1,14 +1,22 @@
 """
-Módulo para consultar dividendos históricos de ativos da B3 via Yahoo Finance
-e calcular proventos recebidos com base na linha do tempo das movimentações.
+Módulo para consultar dividendos/JCP históricos de ativos da B3 via Yahoo Finance
+e B3 (eventos corporativos), calcular proventos brutos/líquidos com IRRF de 15%
+para JCP e cruzar com a linha do tempo das movimentações.
 """
 
+import base64
 import concurrent.futures
 import json
+import threading
 import urllib.request
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 from invest_ai.core.engine import Transaction
+
+
+ALIQUOTA_IRRF_JCP = 0.15
+_B3_CACHE_LOCK = threading.Lock()
+_B3_CORPORATE_CACHE: Dict[str, Dict] = {}
 
 
 def parse_date(date_str: str) -> Optional[datetime]:
@@ -28,17 +36,250 @@ def parse_date(date_str: str) -> Optional[datetime]:
     return None
 
 
+def _parse_br_float(val: object) -> float:
+    """Converte número em string brasileira (ex: '0,018182') ou float para float."""
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    texto = str(val).strip()
+    if not texto:
+        return 0.0
+    if "," in texto and "." in texto:
+        texto = texto.replace(".", "").replace(",", ".")
+    elif "," in texto:
+        texto = texto.replace(",", ".")
+    try:
+        return float(texto)
+    except ValueError:
+        return 0.0
+
+
+def _formatar_cnpj(cnpj_raw: object) -> str:
+    """Formata CNPJ com 14 dígitos para XX.XXX.XXX/XXXX-XX; caso contrário retorna o texto original."""
+    texto = str(cnpj_raw or "").strip()
+    digitos = "".join(ch for ch in texto if ch.isdigit())
+    if len(digitos) == 14:
+        return f"{digitos[:2]}.{digitos[2:5]}.{digitos[5:8]}/{digitos[8:12]}-{digitos[12:]}"
+    return texto
+
+
+def _inferir_tipo_provento_padrao(ticker: str) -> str:
+    """Retorna 'rendimento' para tickers terminados em 11 (FIIs/ETFs) ou 'dividendo' para os demais."""
+    clean = (ticker or "").strip().upper()
+    if clean.endswith("11"):
+        return "rendimento"
+    return "dividendo"
+
+
+def _normalizar_rotulo_provento(raw_label: Optional[str], ticker: str = "") -> str:
+    """Normaliza rótulos de eventos corporativos (B3/Brapi/mocks) para 'dividendo', 'jcp' ou 'rendimento'."""
+    label = str(raw_label or "").strip().lower()
+    if label:
+        if "jcp" in label or "jrs cap" in label or "juros" in label:
+            return "jcp"
+        if "rendimento" in label or "rend" in label:
+            return "rendimento"
+        if "dividendo" in label or "div" in label:
+            return "dividendo"
+    return _inferir_tipo_provento_padrao(ticker)
+
+
+def normalizar_evento_provento(evento: Dict, ticker_fallback: str = "") -> Dict:
+    """
+    Normaliza um evento de provento garantindo tipo, bruto, alíquota de IRRF,
+    IRRF retido e valor líquido sem aplicar tributação em duplicidade.
+    """
+    ev = dict(evento)
+    ticker = str(ev.get("ticker") or ticker_fallback).strip().upper()
+    tipo_provento = _normalizar_rotulo_provento(
+        ev.get("tipo_provento") or ev.get("label") or ev.get("corporateAction"),
+        ticker,
+    )
+
+    if "aliquota_irrf" in ev and ev["aliquota_irrf"] is not None:
+        aliquota_irrf = float(ev["aliquota_irrf"])
+    else:
+        aliquota_irrf = ALIQUOTA_IRRF_JCP if tipo_provento == "jcp" else 0.0
+
+    if "valor_bruto" in ev and ev["valor_bruto"] is not None:
+        valor_bruto = float(ev["valor_bruto"] or 0.0)
+    else:
+        valor_bruto = float(ev.get("amount", ev.get("unit", 0.0)) or 0.0)
+
+    if "irrf" in ev and ev["irrf"] is not None:
+        irrf = float(ev["irrf"] or 0.0)
+    else:
+        irrf = round(valor_bruto * aliquota_irrf, 6)
+
+    if "valor_liquido" in ev and ev["valor_liquido"] is not None:
+        valor_liquido = float(ev["valor_liquido"] or 0.0)
+    else:
+        valor_liquido = round(valor_bruto - irrf, 6)
+
+    ev.update({
+        "ticker": ticker,
+        "tipo_provento": tipo_provento,
+        "aliquota_irrf": aliquota_irrf,
+        "valor_bruto": valor_bruto,
+        "irrf": irrf,
+        "valor_liquido": valor_liquido,
+        "amount": valor_liquido,
+        "cnpj_fonte": str(ev.get("cnpj_fonte", "") or ""),
+        "empresa_fonte": str(ev.get("empresa_fonte", "") or ""),
+    })
+    return ev
+
+
+def _b3_get_json(endpoint: str, payload: Dict) -> object:
+    """Consulta um endpoint JSON público da B3 com parâmetros codificados em Base64."""
+    encoded = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+    url = f"https://sistemaswebb3-listados.b3.com.br/listedCompaniesProxy/CompanyCall/{endpoint}/{encoded}"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+    )
+    with urllib.request.urlopen(req, timeout=4) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _consultar_metadados_proventos_b3(ticker: str) -> Dict:
+    """
+    Consulta metadados da empresa e histórico de proventos na B3 para classificar
+    eventos em Dividendo vs. JCP e enriquecer CNPJ/Razão Social para o IRPF.
+    """
+    clean = (ticker or "").strip().upper()
+    issuing_root = "".join(ch for ch in clean if ch.isalpha())[:4] or clean[:4]
+    if not issuing_root:
+        return {}
+
+    with _B3_CACHE_LOCK:
+        if issuing_root in _B3_CORPORATE_CACHE:
+            return _B3_CORPORATE_CACHE[issuing_root]
+
+    info: Dict = {"empresa": "", "cnpj": "", "eventos": []}
+    try:
+        comp_data = _b3_get_json(
+            "GetInitialCompanies",
+            {"language": "pt-br", "pageNumber": 1, "pageSize": 20, "company": issuing_root},
+        )
+        results = comp_data.get("results", []) if isinstance(comp_data, dict) else []
+        match = next(
+            (c for c in results if str(c.get("issuingCompany", "")).strip().upper() == issuing_root),
+            None,
+        )
+        if not match:
+            with _B3_CACHE_LOCK:
+                _B3_CORPORATE_CACHE[issuing_root] = info
+            return info
+
+        info["empresa"] = str(match.get("companyName", "") or "").strip()
+        info["cnpj"] = _formatar_cnpj(match.get("cnpj", ""))
+        trading_name = str(match.get("tradingName", "") or "").strip()
+
+        eventos: List[Dict] = []
+
+        # 1. Eventos recentes em GetListedSupplementCompany
+        try:
+            supp_data = _b3_get_json(
+                "GetListedSupplementCompany",
+                {"issuingCompany": issuing_root, "language": "pt-br"},
+            )
+            if isinstance(supp_data, list) and supp_data:
+                for item in supp_data[0].get("cashDividends", []) or []:
+                    dt_ev = parse_date(str(item.get("lastDatePrior", "")))
+                    rate = _parse_br_float(item.get("rate"))
+                    if dt_ev and rate > 0:
+                        eventos.append({
+                            "dt": dt_ev,
+                            "rate": rate,
+                            "tipo_provento": _normalizar_rotulo_provento(item.get("label"), clean),
+                        })
+        except Exception:
+            pass
+
+        # 2. Histórico mais amplo em GetListedCashDividends
+        if trading_name:
+            try:
+                cash_data = _b3_get_json(
+                    "GetListedCashDividends",
+                    {
+                        "language": "pt-br",
+                        "pageNumber": 1,
+                        "pageSize": 100,
+                        "tradingName": trading_name,
+                    },
+                )
+                for item in (cash_data.get("results", []) if isinstance(cash_data, dict) else []):
+                    dt_ev = parse_date(str(item.get("lastDatePriorEx", "")))
+                    rate = _parse_br_float(item.get("valueCash"))
+                    if dt_ev and rate > 0:
+                        eventos.append({
+                            "dt": dt_ev,
+                            "rate": rate,
+                            "tipo_provento": _normalizar_rotulo_provento(item.get("corporateAction"), clean),
+                        })
+            except Exception:
+                pass
+
+        info["eventos"] = eventos
+    except Exception:
+        return {}
+
+    with _B3_CACHE_LOCK:
+        _B3_CORPORATE_CACHE[issuing_root] = info
+    return info
+
+
+def _classificar_evento_yahoo_com_b3(
+    ticker: str, dt_yahoo: datetime, amount_yahoo: float, b3_info: Dict
+) -> Tuple[str, str, str]:
+    """
+    Faz o casamento de um evento do Yahoo Finance com os proventos da B3
+    por janela de data e valor unitário bruto.
+    """
+    cnpj = str(b3_info.get("cnpj", "") or "")
+    empresa = str(b3_info.get("empresa", "") or "")
+    eventos = b3_info.get("eventos") or []
+
+    if not eventos:
+        return _inferir_tipo_provento_padrao(ticker), cnpj, empresa
+
+    melhores_data_taxa = []
+    for ev in eventos:
+        diff_dias = abs((dt_yahoo - ev["dt"]).days)
+        diff_taxa = abs(amount_yahoo - ev["rate"])
+        tol_taxa = max(0.002, ev["rate"] * 0.05)
+        if diff_dias <= 35 and diff_taxa <= tol_taxa:
+            melhores_data_taxa.append((diff_dias, diff_taxa, ev["tipo_provento"]))
+
+    if melhores_data_taxa:
+        melhores_data_taxa.sort(key=lambda item: (item[0], item[1]))
+        return melhores_data_taxa[0][2], cnpj, empresa
+
+    # Fallback para pagamentos mensais recorrentes (ex.: JCP mensal com mesma taxa)
+    tipos_taxa_exata = {
+        ev["tipo_provento"]
+        for ev in eventos
+        if abs(amount_yahoo - ev["rate"]) <= max(0.0005, ev["rate"] * 0.01)
+    }
+    if len(tipos_taxa_exata) == 1:
+        return next(iter(tipos_taxa_exata)), cnpj, empresa
+
+    return _inferir_tipo_provento_padrao(ticker), cnpj, empresa
+
+
 def get_dividends_for_ticker(ticker: str) -> List[Dict]:
     """
-    Retorna lista de dividendos pagos:
-    [{'data': 'DD/MM/YYYY', 'mes_ano': 'MM/YYYY', 'dt': datetime, 'timestamp': int, 'amount': float}, ...]
+    Retorna lista de proventos pagos enriquecida com tipo ('dividendo', 'jcp' ou 'rendimento'),
+    valor bruto, IRRF retido na fonte (15% no JCP) e valor líquido recebido.
     """
     clean = ticker.strip().upper()
     yahoo_ticker = f"{clean}.SA" if not clean.endswith(".SA") else clean
 
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_ticker}?events=div&interval=1mo&range=2y"
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_ticker}?events=div&interval=1d&range=2y"
     req = urllib.request.Request(
-        url, 
+        url,
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     )
 
@@ -48,20 +289,29 @@ def get_dividends_for_ticker(ticker: str) -> List[Dict]:
             events = data["chart"]["result"][0].get("events", {})
             divs = events.get("dividends", {})
 
+            b3_info = _consultar_metadados_proventos_b3(clean) if divs else {}
+
             result = []
             for ts_str, item in divs.items():
                 ts = int(ts_str)
                 dt = datetime.fromtimestamp(ts)
-                amt = float(item.get("amount", 0.0))
-                if amt > 0:
-                    result.append({
+                amt_bruto = float(item.get("amount", 0.0))
+                if amt_bruto > 0:
+                    tipo_provento, cnpj_fonte, empresa_fonte = _classificar_evento_yahoo_com_b3(
+                        clean, dt, amt_bruto, b3_info
+                    )
+                    evento_norm = normalizar_evento_provento({
                         "ticker": clean,
                         "data": dt.strftime("%d/%m/%Y"),
                         "mes_ano": dt.strftime("%m/%Y"),
                         "dt": dt,
                         "timestamp": ts,
-                        "amount": amt
-                    })
+                        "valor_bruto": amt_bruto,
+                        "tipo_provento": tipo_provento,
+                        "cnpj_fonte": cnpj_fonte,
+                        "empresa_fonte": empresa_fonte,
+                    }, clean)
+                    result.append(evento_norm)
 
             result.sort(key=lambda x: x["timestamp"], reverse=True)
             return result
@@ -87,9 +337,9 @@ def fetch_all_dividends(tickers: list) -> Dict[str, List[Dict]]:
 
 def calculate_historical_dividends(transactions: List[Transaction], dividends_by_ticker: Dict[str, List[Dict]]):
     """
-    Calcula quanto foi recebido em cada evento de dividendo,
+    Calcula quanto foi recebido em cada evento de provento,
     considerando a quantidade exata de cotas que o investidor possuía
-    até a data daquele provento.
+    até a data daquele evento e diferenciando Dividendo vs. JCP (15% IRRF).
     """
     # 1. Trata e ordena transações cronologicamente
     # Para transações sem data, assume a ordem de inserção
@@ -104,11 +354,13 @@ def calculate_historical_dividends(transactions: List[Transaction], dividends_by
     parsed_txs.sort(key=lambda x: (x[0], x[1]))
 
     all_payments = []
-    monthly_stats = {}  # mes_ano -> {'total': float, 'ativos': set(), 'timestamp': int, 'investido_na_epoca': float}
+    monthly_stats = {}  # mes_ano -> {'total': float, 'total_bruto': float, 'total_irrf': float, 'total_liquido': float, 'ativos': set(), 'timestamp': int}
 
     for ticker, div_list in dividends_by_ticker.items():
+        clean_ticker = str(ticker).strip().upper()
         for d in div_list:
-            div_dt = d.get("dt") or parse_date(d.get("data"))
+            ev = normalizar_evento_provento(d, clean_ticker)
+            div_dt = ev.get("dt") or parse_date(ev.get("data"))
             if not div_dt:
                 continue
 
@@ -134,30 +386,55 @@ def calculate_historical_dividends(transactions: List[Transaction], dividends_by
                         qtd_por_ticker[origem] = 0.0
                         qtd_por_ticker[destino] = qtd_por_ticker.get(destino, 0.0) + qtd_orig * fator
 
-            qtd_na_epoca = qtd_por_ticker.get(ticker, 0.0)
+            qtd_na_epoca = qtd_por_ticker.get(clean_ticker, 0.0)
 
             if qtd_na_epoca > 0:
-                total_pago = qtd_na_epoca * d["amount"]
-                mes_ano = d["mes_ano"]
+                unit_bruto = ev["valor_bruto"]
+                unit_irrf = ev["irrf"]
+                unit_liquido = ev["valor_liquido"]
+
+                total_bruto = round(qtd_na_epoca * unit_bruto, 6)
+                total_irrf = round(qtd_na_epoca * unit_irrf, 6)
+                total_liquido = round(qtd_na_epoca * unit_liquido, 6)
+                mes_ano = ev["mes_ano"]
 
                 all_payments.append({
-                    "data": d["data"],
+                    "data": ev["data"],
                     "mes_ano": mes_ano,
-                    "timestamp": d["timestamp"],
-                    "ticker": ticker,
+                    "timestamp": ev["timestamp"],
+                    "ticker": clean_ticker,
                     "qtd": qtd_na_epoca,
-                    "unit": d["amount"],
-                    "total": total_pago
+                    "tipo_provento": ev["tipo_provento"],
+                    "aliquota_irrf": ev["aliquota_irrf"],
+                    "unit_bruto": unit_bruto,
+                    "unit_irrf": unit_irrf,
+                    "unit_liquido": unit_liquido,
+                    "unit": unit_liquido,
+                    "valor_bruto": total_bruto,
+                    "irrf": total_irrf,
+                    "valor_liquido": total_liquido,
+                    "total_bruto": total_bruto,
+                    "total_irrf": total_irrf,
+                    "total_liquido": total_liquido,
+                    "total": total_liquido,
+                    "cnpj_fonte": ev["cnpj_fonte"],
+                    "empresa_fonte": ev["empresa_fonte"],
                 })
 
                 if mes_ano not in monthly_stats:
                     monthly_stats[mes_ano] = {
-                        "total": 0.0, 
-                        "ativos": set(), 
-                        "timestamp": d["timestamp"]
+                        "total": 0.0,
+                        "total_bruto": 0.0,
+                        "total_irrf": 0.0,
+                        "total_liquido": 0.0,
+                        "ativos": set(),
+                        "timestamp": ev["timestamp"],
                     }
-                monthly_stats[mes_ano]["total"] += total_pago
-                monthly_stats[mes_ano]["ativos"].add(ticker)
+                monthly_stats[mes_ano]["total"] += total_liquido
+                monthly_stats[mes_ano]["total_bruto"] += total_bruto
+                monthly_stats[mes_ano]["total_irrf"] += total_irrf
+                monthly_stats[mes_ano]["total_liquido"] += total_liquido
+                monthly_stats[mes_ano]["ativos"].add(clean_ticker)
 
     all_payments.sort(key=lambda x: x["timestamp"], reverse=True)
     return all_payments, monthly_stats
