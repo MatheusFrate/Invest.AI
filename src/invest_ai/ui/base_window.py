@@ -1092,9 +1092,10 @@ class InvestApp(ctk.CTk):
         tbl_divs_container = self._create_table_card(frame, height=160)
         tbl_divs_container.grid(row=6, column=0, sticky="nsew")
 
-        div_cols = ("data", "ticker", "tipo_provento", "qtd_cotas", "valor_bruto", "irrf", "total_pago")
+        div_cols = ("data_pagamento", "data_com", "ticker", "tipo_provento", "qtd_cotas", "valor_bruto", "irrf", "total_pago")
         self.tree_proventos_detalhe = ttk.Treeview(tbl_divs_container, columns=div_cols, show="headings", selectmode="browse", height=6)
-        self.tree_proventos_detalhe.heading("data", text="Data / Mês")
+        self.tree_proventos_detalhe.heading("data_pagamento", text="Data Pgto")
+        self.tree_proventos_detalhe.heading("data_com", text="Data Com")
         self.tree_proventos_detalhe.heading("ticker", text="Ativo / Cota")
         self.tree_proventos_detalhe.heading("tipo_provento", text="Tipo")
         self.tree_proventos_detalhe.heading("qtd_cotas", text="Qtd Cotas")
@@ -1102,7 +1103,8 @@ class InvestApp(ctk.CTk):
         self.tree_proventos_detalhe.heading("irrf", text="IRRF (15%)")
         self.tree_proventos_detalhe.heading("total_pago", text="Líquido Recebido")
 
-        self.tree_proventos_detalhe.column("data", anchor="center", width=105, minwidth=95)
+        self.tree_proventos_detalhe.column("data_pagamento", anchor="center", width=105, minwidth=95)
+        self.tree_proventos_detalhe.column("data_com", anchor="center", width=105, minwidth=95)
         self.tree_proventos_detalhe.column("ticker", anchor="center", width=100, minwidth=90)
         self.tree_proventos_detalhe.column("tipo_provento", anchor="center", width=115, minwidth=100)
         self.tree_proventos_detalhe.column("qtd_cotas", anchor="e", width=95, minwidth=85)
@@ -1111,7 +1113,7 @@ class InvestApp(ctk.CTk):
         self.tree_proventos_detalhe.column("total_pago", anchor="e", width=130, minwidth=110)
 
         self._attach_tree_scrollbars(tbl_divs_container, self.tree_proventos_detalhe)
-        self._setup_tree_tags_and_context_menu(self.tree_proventos_detalhe, ticker_col_idx=1)
+        self._setup_tree_tags_and_context_menu(self.tree_proventos_detalhe, ticker_col_idx=2)
         self._register_empty_state(
             "proventos_detalhe",
             tbl_divs_container,
@@ -2081,11 +2083,16 @@ class InvestApp(ctk.CTk):
 
         ano_filtro = self.proventos_filter_ano
         if ano_filtro != "Todos":
-            pagamentos_filtrados = [p for p in todos_pagamentos if str(p.get("data", "")).endswith(f"/{ano_filtro}")]
+            pagamentos_filtrados = [
+                p for p in todos_pagamentos
+                if str(p.get("data_pagamento") or p.get("data", "")).endswith(f"/{ano_filtro}")
+            ]
             stats_filtradas = {m: st for m, st in mensal_stats.items() if m.endswith(f"/{ano_filtro}")}
         else:
-            pagamentos_filtrados = todos_pagamentos
+            pagamentos_filtrados = list(todos_pagamentos)
             stats_filtradas = mensal_stats
+
+        pagamentos_filtrados.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
 
         for idx, p in enumerate(pagamentos_filtrados):
             zebra = "even" if idx % 2 == 0 else "odd"
@@ -2101,9 +2108,12 @@ class InvestApp(ctk.CTk):
             total_irrf = float(p.get("total_irrf", 0.0) or 0.0)
             total_liquido = float(p.get("total_liquido", p.get("total", 0.0)) or 0.0)
             str_irrf = f"-R$ {total_irrf:.2f}" if total_irrf > 0.0001 else "Isento"
+            data_pgto = p.get("data_pagamento") or p.get("data", "-")
+            data_com = p.get("data_com") or data_pgto
 
             self.tree_proventos_detalhe.insert("", "end", values=(
-                p["data"],
+                data_pgto,
+                data_com,
                 p["ticker"],
                 tipo_label,
                 f"{p['qtd']:g}",

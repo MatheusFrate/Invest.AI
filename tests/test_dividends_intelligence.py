@@ -22,6 +22,7 @@ from invest_ai.services.dividends_service import (
     normalizar_evento_provento,
 )
 from invest_ai.services.excel_handler import (
+    PROVENTOS_HEADERS,
     load_dividends_from_excel,
     save_dividends_to_excel,
     save_transactions_batch_to_excel,
@@ -611,6 +612,8 @@ def test_excel_roundtrip_e_merge_proventos(tmp_path):
         "PETR4": [
             {
                 "ticker": "PETR4",
+                "data_com": "20/03/2026",
+                "data_pagamento": "20/03/2026",
                 "data": "20/03/2026",
                 "mes_ano": "03/2026",
                 "dt": datetime(2026, 3, 20),
@@ -624,10 +627,8 @@ def test_excel_roundtrip_e_merge_proventos(tmp_path):
         "ITUB4": [
             {
                 "ticker": "ITUB4",
-                "data": "01/04/2026",
-                "mes_ano": "04/2026",
-                "dt": datetime(2026, 4, 1),
-                "timestamp": int(datetime(2026, 4, 1).timestamp()),
+                "data_com": "18/12/2025",
+                "data_pagamento": "10/01/2026",
                 "valor_bruto": 0.20,
                 "tipo_provento": "jcp",
                 "cnpj_fonte": "60.872.504/0001-23",
@@ -651,6 +652,12 @@ def test_excel_roundtrip_e_merge_proventos(tmp_path):
     adicionados_1 = save_dividends_to_excel(lote_inicial, str(excel_file))
     assert adicionados_1 == 3
 
+    import openpyxl
+    wb = openpyxl.load_workbook(excel_file, data_only=True)
+    assert "proventos" in wb.sheetnames
+    header_lido = [cell.value for cell in wb["proventos"][1]]
+    assert header_lido == PROVENTOS_HEADERS
+
     # Salvar novamente o mesmo lote não deve duplicar
     adicionados_2 = save_dividends_to_excel(lote_inicial, str(excel_file))
     assert adicionados_2 == 0
@@ -659,8 +666,12 @@ def test_excel_roundtrip_e_merge_proventos(tmp_path):
     assert set(carregados.keys()) == {"PETR4", "ITUB4", "MXRF11"}
 
     ev_itub = carregados["ITUB4"][0]
-    assert ev_itub["dt"] == datetime(2026, 4, 1)
-    assert ev_itub["timestamp"] == int(datetime(2026, 4, 1).timestamp())
+    assert ev_itub["data_com"] == "18/12/2025"
+    assert ev_itub["data_pagamento"] == "10/01/2026"
+    assert ev_itub["data"] == "10/01/2026"
+    assert ev_itub["mes_ano"] == "01/2026"
+    assert ev_itub["dt"] == datetime(2026, 1, 10)
+    assert ev_itub["timestamp"] == int(datetime(2026, 1, 10).timestamp())
     assert ev_itub["tipo_provento"] == "jcp"
     assert ev_itub["valor_bruto"] == pytest.approx(0.20)
     assert ev_itub["irrf"] == pytest.approx(0.03)
@@ -802,3 +813,158 @@ def test_invest_context_busca_proventos_de_ativos_zerados(tmp_path, monkeypatch)
     pagamentos2, stats2 = ctx2.obter_proventos_historicos()
     assert len(pagamentos2) == 3
     assert stats2["09/2026"]["total_liquido"] == pytest.approx(22.50)
+
+
+def test_provento_usa_data_com_para_direito_e_data_pagamento_para_mes():
+    """
+    Valida que a quantidade elegível é calculada até data_com (permitindo venda na Data Ex
+    ou antes do pagamento sem perder o provento), enquanto mes_ano/data/timestamp usam
+    data_pagamento. Compra após data_com (antes do pagamento) não gera direito.
+    """
+    txs = [
+        # Elegível: comprou antes da Data Com e vendeu na Data Ex (antes da Data Pagamento)
+        Transaction(data="10/12/2025", ticker="BBAS3", tipo_ativo="ação", operacao="compra", quantidade=100.0, valor_unitario=25.0),
+        Transaction(data="22/12/2025", ticker="BBAS3", tipo_ativo="ação", operacao="venda", quantidade=100.0, valor_unitario=26.0),
+        # Não elegível: comprou depois da Data Com de VALE3 (20/12/2025), mesmo antes do pagamento (15/01/2026)
+        Transaction(data="23/12/2025", ticker="VALE3", tipo_ativo="ação", operacao="compra", quantidade=50.0, valor_unitario=60.0),
+    ]
+
+    divs = {
+        "BBAS3": [
+            {
+                "ticker": "BBAS3",
+                "data_com": "19/12/2025",
+                "data_pagamento": "15/01/2026",
+                "valor_bruto": 0.40,
+                "tipo_provento": "dividendo",
+            }
+        ],
+        "VALE3": [
+            {
+                "ticker": "VALE3",
+                "data_com": "20/12/2025",
+                "data_pagamento": "15/01/2026",
+                "valor_bruto": 1.00,
+                "tipo_provento": "dividendo",
+            }
+        ],
+    }
+
+    payments, stats = calculate_historical_dividends(txs, divs)
+    assert len(payments) == 1
+
+    pgto = payments[0]
+    assert pgto["ticker"] == "BBAS3"
+    assert pgto["qtd"] == pytest.approx(100.0)
+    assert pgto["data_com"] == "19/12/2025"
+    assert pgto["data_pagamento"] == "15/01/2026"
+    assert pgto["data"] == "15/01/2026"
+    assert pgto["mes_ano"] == "01/2026"
+    assert pgto["total_liquido"] == pytest.approx(40.00)
+
+    assert set(stats.keys()) == {"01/2026"}
+    assert "12/2025" not in stats
+    assert stats["01/2026"]["total_liquido"] == pytest.approx(40.00)
+
+
+def test_get_dividends_for_ticker_extrai_data_com_e_data_pagamento_b3(monkeypatch):
+    """
+    Valida offline que get_dividends_for_ticker extrai data_com (lastDatePrior / lastDatePriorEx)
+    e data_pagamento (paymentDate) da B3, mantendo fallback para Data Ex do Yahoo quando ausente.
+    """
+    import json
+    from invest_ai.services import dividends_service
+
+    dividends_service._B3_CORPORATE_CACHE.clear()
+
+    ts_yahoo_ex_1 = int(datetime(2025, 12, 22).timestamp())
+    ts_yahoo_ex_2 = int(datetime(2026, 3, 10).timestamp())
+
+    yahoo_payload = {
+        "chart": {
+            "result": [
+                {
+                    "events": {
+                        "dividends": {
+                            str(ts_yahoo_ex_1): {"amount": 0.50},
+                            str(ts_yahoo_ex_2): {"amount": 0.30},
+                        }
+                    }
+                }
+            ]
+        }
+    }
+    b3_initial_payload = {
+        "results": [
+            {
+                "issuingCompany": "BBSE",
+                "companyName": "BB SEGURIDADE PARTICIPACOES S.A.",
+                "tradingName": "BBSEGURIDADE",
+                "cnpj": "17344597000194",
+            }
+        ]
+    }
+    b3_supp_payload = [
+        {
+            "cashDividends": [
+                {
+                    "lastDatePrior": "19/12/2025",
+                    "paymentDate": "09/01/2026",
+                    "rate": "0,500000",
+                    "label": "DIVIDENDO",
+                }
+            ]
+        }
+    ]
+    b3_cash_payload = {
+        "results": [
+            {
+                "lastDatePriorEx": "09/03/2026",
+                "paymentDate": "",  # Sem data de pagamento -> fallback para Data Ex do Yahoo
+                "valueCash": "0,300000",
+                "corporateAction": "DIVIDENDO",
+            }
+        ]
+    }
+
+    class FakeResp:
+        def __init__(self, data):
+            self._raw = json.dumps(data).encode("utf-8")
+
+        def read(self):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=6):
+        url = req.full_url
+        if "query1.finance.yahoo.com" in url:
+            return FakeResp(yahoo_payload)
+        if "GetInitialCompanies" in url:
+            return FakeResp(b3_initial_payload)
+        if "GetListedSupplementCompany" in url:
+            return FakeResp(b3_supp_payload)
+        if "GetListedCashDividends" in url:
+            return FakeResp(b3_cash_payload)
+        raise AssertionError(f"URL inesperada: {url}")
+
+    monkeypatch.setattr(dividends_service.urllib.request, "urlopen", fake_urlopen)
+    eventos = dividends_service.get_dividends_for_ticker("BBSE3")
+    assert len(eventos) == 2
+
+    ev_virada = next(e for e in eventos if e["valor_bruto"] == pytest.approx(0.50))
+    assert ev_virada["data_com"] == "19/12/2025"
+    assert ev_virada["data_pagamento"] == "09/01/2026"
+    assert ev_virada["data"] == "09/01/2026"
+    assert ev_virada["mes_ano"] == "01/2026"
+    assert ev_virada["timestamp"] == int(datetime(2026, 1, 9).timestamp())
+
+    ev_fallback = next(e for e in eventos if e["valor_bruto"] == pytest.approx(0.30))
+    assert ev_fallback["data_com"] == "09/03/2026"
+    assert ev_fallback["data_pagamento"] == "10/03/2026"
+    assert ev_fallback["data"] == "10/03/2026"
+    assert ev_fallback["mes_ano"] == "03/2026"

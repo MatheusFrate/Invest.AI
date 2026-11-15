@@ -365,3 +365,35 @@ def test_guia_irpf_separa_dividendos_codigo_09_fiis_codigo_26_e_jcp_codigo_10():
     assert "Total Líquido: R$ 0,17" in secao_exclusivos
     assert "ITUB4 (ITAU UNIBANCO HOLDING S.A. - CNPJ 60.872.504/0001-23): R$ 0,17" in secao_exclusivos
     assert "Bruto: R$ 0,20 | IRRF 15% retido na fonte: R$ 0,03" in secao_exclusivos
+
+
+def test_guia_irpf_respeita_data_com_e_data_pagamento_na_virada_de_ano():
+    """
+    Valida que provento com Data Com em 12/2025 e Data Pagamento em 01/2026
+    (com venda total na Data Ex em 12/2025) entra apenas no IRPF de 2026, e não em 2025.
+    """
+    ctx = InvestContext(excel_path="nao_existe.xlsx")
+    ctx.engine.set_transactions([
+        Transaction(data="05/12/2025", ticker="ITSA4", tipo_ativo="ação", operacao="compra", quantidade=100, valor_unitario=10.0),
+        Transaction(data="22/12/2025", ticker="ITSA4", tipo_ativo="ação", operacao="venda", quantidade=100, valor_unitario=11.0),
+    ])
+    ctx._carteira_carregada = True
+    ctx.definir_dados_proventos({
+        "ITSA4": [
+            {
+                "ticker": "ITSA4",
+                "data_com": "19/12/2025",
+                "data_pagamento": "08/01/2026",
+                "valor_bruto": 0.50,
+                "tipo_provento": "dividendo",
+            }
+        ]
+    })
+
+    guia_2025 = gerar_conteudo_guia_irpf_texto(ctx, 2025)
+    assert "Nenhum provento registrado ou disponível para 2025" in guia_2025
+    assert "ITSA4: R$ 50,00" not in guia_2025
+
+    guia_2026 = gerar_conteudo_guia_irpf_texto(ctx, 2026)
+    assert "2. FICHA RENDIMENTOS ISENTOS E NÃO TRIBUTÁVEIS (2026)" in guia_2026
+    assert "ITSA4: R$ 50,00" in guia_2026

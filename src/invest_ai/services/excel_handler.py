@@ -12,7 +12,8 @@ from invest_ai.services.dividends_service import normalizar_evento_provento, par
 
 
 PROVENTOS_HEADERS = [
-    "Data",
+    "Data Com",
+    "Data Pagamento",
     "Mês/Ano",
     "Ticker",
     "Tipo",
@@ -443,6 +444,77 @@ def _parse_optional_float(val: object) -> Optional[float]:
         return None
 
 
+def _is_proventos_v2_header(ws) -> bool:
+    """Verifica se a aba 'proventos' já usa o cabeçalho de 11 colunas com Data Com e Data Pagamento."""
+    first_row = next(ws.iter_rows(values_only=True, min_row=1, max_row=1), None)
+    if not first_row:
+        return True
+    headers = [str(c or "").strip().lower() for c in first_row]
+    return len(headers) >= 11 or ("data com" in headers and "data pagamento" in headers)
+
+
+def _parse_proventos_row(row: tuple, has_data_com_col: bool) -> Optional[Dict]:
+    """Extrai e normaliza os campos de uma linha da aba 'proventos' (suportando layout v1 e v2)."""
+    if not row or not any(row):
+        return None
+
+    if has_data_com_col:
+        data_com_str = normalizar_data_br(row[0]) if len(row) > 0 and row[0] is not None else ""
+        data_pgto_str = normalizar_data_br(row[1]) if len(row) > 1 and row[1] is not None else ""
+        offset = 1
+    else:
+        data_com_str = normalizar_data_br(row[0]) if len(row) > 0 and row[0] is not None else ""
+        data_pgto_str = data_com_str
+        offset = 0
+
+    dt_pgto = parse_date(data_pgto_str) or parse_date(data_com_str)
+    dt_com = parse_date(data_com_str) or dt_pgto
+    if not dt_pgto or not dt_com:
+        return None
+
+    data_com_fmt = dt_com.strftime("%d/%m/%Y")
+    data_pgto_fmt = dt_pgto.strftime("%d/%m/%Y")
+
+    mes_ano_raw = str(row[1 + offset]).strip() if len(row) > 1 + offset and row[1 + offset] is not None else ""
+    mes_ano = mes_ano_raw if "/" in mes_ano_raw else dt_pgto.strftime("%m/%Y")
+    ticker = str(row[2 + offset]).strip().upper() if len(row) > 2 + offset and row[2 + offset] is not None else ""
+    if not ticker:
+        return None
+
+    tipo = str(row[3 + offset]).strip().lower() if len(row) > 3 + offset and row[3 + offset] is not None else ""
+    unit_bruto = _parse_optional_float(row[4 + offset]) if len(row) > 4 + offset else None
+    if unit_bruto is None:
+        unit_bruto = 0.0
+    unit_irrf = _parse_optional_float(row[5 + offset]) if len(row) > 5 + offset else None
+    unit_liquido = _parse_optional_float(row[6 + offset]) if len(row) > 6 + offset else None
+    cnpj_fonte = str(row[7 + offset]).strip() if len(row) > 7 + offset and row[7 + offset] is not None else ""
+    empresa_fonte = str(row[8 + offset]).strip() if len(row) > 8 + offset and row[8 + offset] is not None else ""
+    manual = _is_manual_flag(row[9 + offset] if len(row) > 9 + offset else "não")
+
+    raw_ev: Dict = {
+        "ticker": ticker,
+        "data_com": data_com_fmt,
+        "data_pagamento": data_pgto_fmt,
+        "data": data_pgto_fmt,
+        "mes_ano": mes_ano,
+        "dt": dt_pgto,
+        "timestamp": int(dt_pgto.timestamp()),
+        "tipo_provento": tipo,
+        "valor_bruto": unit_bruto,
+        "cnpj_fonte": cnpj_fonte,
+        "empresa_fonte": empresa_fonte,
+        "manual": manual,
+    }
+    if unit_irrf is not None:
+        raw_ev["irrf"] = unit_irrf
+    if unit_liquido is not None:
+        raw_ev["valor_liquido"] = unit_liquido
+
+    ev_norm = normalizar_evento_provento(raw_ev, ticker)
+    ev_norm["manual"] = manual
+    return ev_norm
+
+
 def load_dividends_from_excel(filepath: str = DEFAULT_EXCEL_PATH) -> Dict[str, List[Dict]]:
     """
     Lê os eventos unitários de proventos persistidos na aba 'proventos' do Excel,
@@ -457,53 +529,14 @@ def load_dividends_from_excel(filepath: str = DEFAULT_EXCEL_PATH) -> Dict[str, L
         return {}
 
     ws = wb["proventos"]
+    has_data_com_col = _is_proventos_v2_header(ws)
     result: Dict[str, List[Dict]] = {}
 
     for row in ws.iter_rows(values_only=True, min_row=2):
-        if not any(row):
-            continue
         try:
-            data_str = normalizar_data_br(row[0]) if len(row) > 0 and row[0] is not None else ""
-            dt = parse_date(data_str)
-            if not dt:
-                continue
-
-            mes_ano_raw = str(row[1]).strip() if len(row) > 1 and row[1] is not None else ""
-            mes_ano = mes_ano_raw if "/" in mes_ano_raw else dt.strftime("%m/%Y")
-            ticker = str(row[2]).strip().upper() if len(row) > 2 and row[2] is not None else ""
-            if not ticker:
-                continue
-
-            tipo = str(row[3]).strip().lower() if len(row) > 3 and row[3] is not None else ""
-            unit_bruto = _parse_optional_float(row[4]) if len(row) > 4 else None
-            if unit_bruto is None:
-                unit_bruto = 0.0
-            unit_irrf = _parse_optional_float(row[5]) if len(row) > 5 else None
-            unit_liquido = _parse_optional_float(row[6]) if len(row) > 6 else None
-            cnpj_fonte = str(row[7]).strip() if len(row) > 7 and row[7] is not None else ""
-            empresa_fonte = str(row[8]).strip() if len(row) > 8 and row[8] is not None else ""
-            manual = _is_manual_flag(row[9] if len(row) > 9 else "não")
-
-            raw_ev: Dict = {
-                "ticker": ticker,
-                "data": dt.strftime("%d/%m/%Y"),
-                "mes_ano": mes_ano,
-                "dt": dt,
-                "timestamp": int(dt.timestamp()),
-                "tipo_provento": tipo,
-                "valor_bruto": unit_bruto,
-                "cnpj_fonte": cnpj_fonte,
-                "empresa_fonte": empresa_fonte,
-                "manual": manual,
-            }
-            if unit_irrf is not None:
-                raw_ev["irrf"] = unit_irrf
-            if unit_liquido is not None:
-                raw_ev["valor_liquido"] = unit_liquido
-
-            ev_norm = normalizar_evento_provento(raw_ev, ticker)
-            ev_norm["manual"] = manual
-            result.setdefault(ticker, []).append(ev_norm)
+            ev_norm = _parse_proventos_row(row, has_data_com_col)
+            if ev_norm is not None:
+                result.setdefault(ev_norm["ticker"], []).append(ev_norm)
         except Exception:
             continue
 
@@ -519,7 +552,7 @@ def save_dividends_to_excel(
 ) -> int:
     """
     Faz merge incremental de eventos unitários de proventos na aba 'proventos',
-    usando chave única (data, ticker, tipo_provento).
+    usando chave única (data_com, data_pagamento, ticker, tipo_provento).
     Preserva integralmente registros marcados com Manual = 'sim' e permite
     enriquecimento de metadados B3 (CNPJ, Empresa e JCP) em linhas automáticas.
     Retorna a quantidade de novos eventos adicionados.
@@ -544,26 +577,51 @@ def save_dividends_to_excel(
             sheet_created = True
         else:
             ws = wb["proventos"]
+            if not _is_proventos_v2_header(ws):
+                linhas_migradas = []
+                for row in ws.iter_rows(values_only=True, min_row=2):
+                    ev_mig = _parse_proventos_row(row, has_data_com_col=False)
+                    if ev_mig is not None:
+                        linhas_migradas.append([
+                            ev_mig["data_com"],
+                            ev_mig["data_pagamento"],
+                            ev_mig["mes_ano"],
+                            ev_mig["ticker"],
+                            ev_mig["tipo_provento"],
+                            round(float(ev_mig["valor_bruto"]), 6),
+                            round(float(ev_mig["irrf"]), 6),
+                            round(float(ev_mig["valor_liquido"]), 6),
+                            ev_mig["cnpj_fonte"],
+                            ev_mig["empresa_fonte"],
+                            ev_mig["manual"],
+                        ])
+                ws.delete_rows(1, ws.max_row)
+                ws.append(PROVENTOS_HEADERS)
+                for linha in linhas_migradas:
+                    ws.append(linha)
+                sheet_created = True
 
-    by_key: Dict[Tuple[str, str, str], Dict] = {}
-    by_date_ticker: Dict[Tuple[str, str], List[Dict]] = {}
+    by_key: Dict[Tuple[str, str, str, str], Dict] = {}
+    by_dates_ticker: Dict[Tuple[str, str, str], List[Dict]] = {}
 
     for row_idx, row in enumerate(ws.iter_rows(values_only=True, min_row=2), 2):
         if not any(row):
             continue
-        r_data = normalizar_data_br(row[0]) if len(row) > 0 and row[0] is not None else ""
-        r_ticker = str(row[2] or "").strip().upper() if len(row) > 2 else ""
-        r_tipo = str(row[3] or "").strip().lower() if len(row) > 3 else ""
-        if not r_data or not r_ticker:
+        r_data_com = normalizar_data_br(row[0]) if len(row) > 0 and row[0] is not None else ""
+        r_data_pgto = normalizar_data_br(row[1]) if len(row) > 1 and row[1] is not None else ""
+        r_ticker = str(row[3] or "").strip().upper() if len(row) > 3 else ""
+        r_tipo = str(row[4] or "").strip().lower() if len(row) > 4 else ""
+        if not r_data_com or not r_data_pgto or not r_ticker:
             continue
-        r_bruto = _parse_optional_float(row[4]) if len(row) > 4 else None
-        r_cnpj = str(row[7] or "").strip() if len(row) > 7 and row[7] is not None else ""
-        r_empresa = str(row[8] or "").strip() if len(row) > 8 and row[8] is not None else ""
-        r_manual = _is_manual_flag(row[9] if len(row) > 9 else "não")
+        r_bruto = _parse_optional_float(row[5]) if len(row) > 5 else None
+        r_cnpj = str(row[8] or "").strip() if len(row) > 8 and row[8] is not None else ""
+        r_empresa = str(row[9] or "").strip() if len(row) > 9 and row[9] is not None else ""
+        r_manual = _is_manual_flag(row[10] if len(row) > 10 else "não")
 
         info = {
             "row_idx": row_idx,
-            "data": r_data,
+            "data_com": r_data_com,
+            "data_pagamento": r_data_pgto,
             "ticker": r_ticker,
             "tipo": r_tipo,
             "bruto": r_bruto if r_bruto is not None else 0.0,
@@ -571,8 +629,8 @@ def save_dividends_to_excel(
             "empresa": r_empresa,
             "manual": r_manual,
         }
-        by_key[(r_data, r_ticker, r_tipo)] = info
-        by_date_ticker.setdefault((r_data, r_ticker), []).append(info)
+        by_key[(r_data_com, r_data_pgto, r_ticker, r_tipo)] = info
+        by_dates_ticker.setdefault((r_data_com, r_data_pgto, r_ticker), []).append(info)
 
     novos_adicionados = 0
     atualizados = 0
@@ -582,13 +640,14 @@ def save_dividends_to_excel(
             continue
         for raw_ev in eventos:
             ev = normalizar_evento_provento(raw_ev, ticker)
-            data_str = normalizar_data_br(ev.get("data") or ev.get("dt"))
-            dt = ev.get("dt") or parse_date(data_str)
-            if not dt:
+            dt_pgto = parse_date(ev.get("data_pagamento") or "") or ev.get("dt") or parse_date(ev.get("data") or "")
+            dt_com = parse_date(ev.get("data_com") or "") or dt_pgto
+            if not dt_pgto or not dt_com:
                 continue
 
-            data_fmt = dt.strftime("%d/%m/%Y")
-            mes_ano = str(ev.get("mes_ano") or "").strip() or dt.strftime("%m/%Y")
+            data_com_fmt = dt_com.strftime("%d/%m/%Y")
+            data_pgto_fmt = dt_pgto.strftime("%d/%m/%Y")
+            mes_ano = str(ev.get("mes_ano") or "").strip() or dt_pgto.strftime("%m/%Y")
             tkr = ev["ticker"]
             if not tkr:
                 continue
@@ -601,7 +660,7 @@ def save_dividends_to_excel(
             empresa = str(ev.get("empresa_fonte", "") or "").strip()
             manual_in = _is_manual_flag(raw_ev.get("manual", "não"))
 
-            key = (data_fmt, tkr, tipo)
+            key = (data_com_fmt, data_pgto_fmt, tkr, tipo)
             if key in by_key:
                 info = by_key[key]
                 if info["manual"] == "sim":
@@ -613,18 +672,18 @@ def save_dividends_to_excel(
 
                 if novo_cnpj != info["cnpj"] or nova_empresa != info["empresa"] or novo_manual != info["manual"]:
                     if novo_cnpj != info["cnpj"]:
-                        ws.cell(row=info["row_idx"], column=8, value=novo_cnpj)
+                        ws.cell(row=info["row_idx"], column=9, value=novo_cnpj)
                         info["cnpj"] = novo_cnpj
                     if nova_empresa != info["empresa"]:
-                        ws.cell(row=info["row_idx"], column=9, value=nova_empresa)
+                        ws.cell(row=info["row_idx"], column=10, value=nova_empresa)
                         info["empresa"] = nova_empresa
                     if novo_manual != info["manual"]:
-                        ws.cell(row=info["row_idx"], column=10, value=novo_manual)
+                        ws.cell(row=info["row_idx"], column=11, value=novo_manual)
                         info["manual"] = novo_manual
                     atualizados += 1
                 continue
 
-            existentes_dt = by_date_ticker.get((data_fmt, tkr), [])
+            existentes_dt = by_dates_ticker.get((data_com_fmt, data_pgto_fmt, tkr), [])
             if any(
                 item["manual"] == "sim" and abs(item["bruto"] - unit_bruto) <= 1e-4
                 for item in existentes_dt
@@ -647,25 +706,26 @@ def save_dividends_to_excel(
                 row_idx = auto_div["row_idx"]
                 novo_cnpj = cnpj or auto_div["cnpj"]
                 nova_empresa = empresa or auto_div["empresa"]
-                ws.cell(row=row_idx, column=4, value="jcp")
-                ws.cell(row=row_idx, column=6, value=unit_irrf)
-                ws.cell(row=row_idx, column=7, value=unit_liquido)
-                ws.cell(row=row_idx, column=8, value=novo_cnpj)
-                ws.cell(row=row_idx, column=9, value=nova_empresa)
+                ws.cell(row=row_idx, column=5, value="jcp")
+                ws.cell(row=row_idx, column=7, value=unit_irrf)
+                ws.cell(row=row_idx, column=8, value=unit_liquido)
+                ws.cell(row=row_idx, column=9, value=novo_cnpj)
+                ws.cell(row=row_idx, column=10, value=nova_empresa)
                 if manual_in == "sim":
-                    ws.cell(row=row_idx, column=10, value="sim")
+                    ws.cell(row=row_idx, column=11, value="sim")
                     auto_div["manual"] = "sim"
 
-                by_key.pop((data_fmt, tkr, "dividendo"), None)
+                by_key.pop((data_com_fmt, data_pgto_fmt, tkr, "dividendo"), None)
                 auto_div["tipo"] = "jcp"
                 auto_div["cnpj"] = novo_cnpj
                 auto_div["empresa"] = nova_empresa
-                by_key[(data_fmt, tkr, "jcp")] = auto_div
+                by_key[(data_com_fmt, data_pgto_fmt, tkr, "jcp")] = auto_div
                 atualizados += 1
                 continue
 
             ws.append([
-                data_fmt,
+                data_com_fmt,
+                data_pgto_fmt,
                 mes_ano,
                 tkr,
                 tipo,
@@ -678,7 +738,8 @@ def save_dividends_to_excel(
             ])
             info_nova = {
                 "row_idx": ws.max_row,
-                "data": data_fmt,
+                "data_com": data_com_fmt,
+                "data_pagamento": data_pgto_fmt,
                 "ticker": tkr,
                 "tipo": tipo,
                 "bruto": unit_bruto,
@@ -687,7 +748,7 @@ def save_dividends_to_excel(
                 "manual": manual_in,
             }
             by_key[key] = info_nova
-            by_date_ticker.setdefault((data_fmt, tkr), []).append(info_nova)
+            by_dates_ticker.setdefault((data_com_fmt, data_pgto_fmt, tkr), []).append(info_nova)
             novos_adicionados += 1
 
     if novos_adicionados > 0 or atualizados > 0 or sheet_created:
