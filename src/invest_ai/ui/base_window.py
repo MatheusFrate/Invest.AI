@@ -14,7 +14,11 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
 from invest_ai.core.engine import InvestmentEngine, Transaction
 from invest_ai.services.quotes_service import fetch_all_quotes
-from invest_ai.services.dividends_service import fetch_all_dividends, calculate_historical_dividends
+from invest_ai.services.dividends_service import (
+    fetch_all_dividends,
+    calculate_historical_dividends,
+    extrair_tickers_historicos,
+)
 from invest_ai.ui.charts import (
     create_allocation_by_class_figure,
     create_allocation_by_ticker_figure,
@@ -32,6 +36,8 @@ from invest_ai.services.excel_handler import (
     delete_transaction_from_excel,
     load_paid_darfs,
     record_paid_darf,
+    load_dividends_from_excel,
+    save_dividends_to_excel,
     DEFAULT_EXCEL_PATH
 )
 
@@ -1965,12 +1971,11 @@ class InvestApp(ctk.CTk):
         # 3. Extrato Completo
         self._populate_historico_table()
 
-        # 4. Rentabilidade Total (Cota + Proventos)
-        if self.dividends_data:
-            self._last_dividends_calc = calculate_historical_dividends(
-                self.transactions, self.dividends_data
-            )
-        self._update_rentabilidade_view()
+        # 4. Proventos e Rentabilidade Total (Cota + Proventos)
+        proventos_salvos = load_dividends_from_excel(DEFAULT_EXCEL_PATH)
+        if proventos_salvos:
+            self.dividends_data = proventos_salvos
+        self._update_dividends_view()
 
     def _update_sync_status_label(self):
         if self.is_fetching_quotes or self.is_fetching_dividends:
@@ -2019,9 +2024,17 @@ class InvestApp(ctk.CTk):
 
         def task():
             res = self.engine.calculate()
-            tickers = list(res['wallet'].keys())
+            tickers_hist = extrair_tickers_historicos(self.transactions)
+            tickers_wallet = [t.strip().upper() for t in res["wallet"].keys() if t]
+            tickers = sorted(set(tickers_hist) | set(tickers_wallet))
             novos_proventos = fetch_all_dividends(tickers)
-            self.dividends_data.update(novos_proventos)
+            if novos_proventos:
+                save_dividends_to_excel(novos_proventos, DEFAULT_EXCEL_PATH)
+            recarregados = load_dividends_from_excel(DEFAULT_EXCEL_PATH)
+            if recarregados:
+                self.dividends_data = recarregados
+            else:
+                self.dividends_data.update(novos_proventos)
 
             self.after(0, self._on_dividends_fetched)
 

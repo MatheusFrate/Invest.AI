@@ -319,6 +319,27 @@ def get_dividends_for_ticker(ticker: str) -> List[Dict]:
         return []
 
 
+def extrair_tickers_historicos(transactions: List[Transaction]) -> List[str]:
+    """
+    Extrai todos os tickers históricos únicos (em maiúsculas e ordenados) a partir
+    das transações, incluindo ativos já encerrados (vendidos totalmente) e ambos
+    os lados de operações de conversão no formato 'ORIGEM->DESTINO'.
+    """
+    tickers: set[str] = set()
+    for tx in transactions or []:
+        raw_ticker = str(getattr(tx, "ticker", "") or "").strip().upper()
+        if not raw_ticker:
+            continue
+        if "->" in raw_ticker:
+            for parte in raw_ticker.split("->"):
+                limpo = parte.strip().upper()
+                if limpo:
+                    tickers.add(limpo)
+        else:
+            tickers.add(raw_ticker)
+    return sorted(tickers)
+
+
 def fetch_all_dividends(tickers: list) -> Dict[str, List[Dict]]:
     unique_tickers = list(set([t.strip().upper() for t in tickers if t]))
     dividends_by_ticker = {}

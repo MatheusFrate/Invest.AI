@@ -18,7 +18,13 @@ from invest_ai.agent.tools import (
 from invest_ai.agent.agent import criar_agente_assistente
 from invest_ai.services.dividends_service import (
     calculate_historical_dividends,
+    extrair_tickers_historicos,
     normalizar_evento_provento,
+)
+from invest_ai.services.excel_handler import (
+    load_dividends_from_excel,
+    save_dividends_to_excel,
+    save_transactions_batch_to_excel,
 )
 
 
@@ -508,3 +514,291 @@ def test_get_dividends_for_ticker_classifica_jcp_b3_e_fallback_offline(monkeypat
     assert len(eventos_fallback) == 2
     assert all(e["tipo_provento"] == "dividendo" for e in eventos_fallback)
     assert all(e["irrf"] == 0.0 for e in eventos_fallback)
+
+
+def test_extrair_tickers_historicos_inclui_encerrados_e_conversoes():
+    """Valida extração de ativos vendidos totalmente e ambos os lados de conversão (ORIGEM->DESTINO)."""
+    txs = [
+        Transaction(data="10/08/2026", ticker="irim11", tipo_ativo="fii", operacao="compra", quantidade=50, valor_unitario=80.0),
+        Transaction(data="05/10/2026", ticker="IRIM11", tipo_ativo="fii", operacao="venda", quantidade=50, valor_unitario=82.0),
+        Transaction(data="10/08/2026", ticker="xpsf11", tipo_ativo="fii", operacao="compra", quantidade=100, valor_unitario=8.0),
+        Transaction(data="05/10/2026", ticker="XPSF11", tipo_ativo="fii", operacao="venda", quantidade=100, valor_unitario=8.5),
+        Transaction(data="15/08/2026", ticker="mxrf11", tipo_ativo="fii", operacao="compra", quantidade=200, valor_unitario=10.0),
+        Transaction(data="20/08/2026", ticker="snff11", tipo_ativo="fii", operacao="desdobramento", quantidade=2.0, valor_unitario=0.0),
+        Transaction(data="01/09/2026", ticker="irdm11->irim11", tipo_ativo="fii", operacao="conversao", quantidade=1.0, valor_unitario=0.0),
+    ]
+
+    tickers = extrair_tickers_historicos(txs)
+    assert tickers == ["IRDM11", "IRIM11", "MXRF11", "SNFF11", "XPSF11"]
+
+
+def test_proventos_ativo_vendido_totalmente_preserva_meses_anteriores():
+    """
+    Valida que ativos vendidos totalmente em outubro (IRIM11 e XPSF11) contabilizam
+    os proventos recebidos em setembro e ignoram pagamentos posteriores à venda total.
+    """
+    txs = [
+        Transaction(data="10/08/2026", ticker="IRIM11", tipo_ativo="fii", operacao="compra", quantidade=10.0, valor_unitario=80.0),
+        Transaction(data="05/10/2026", ticker="IRIM11", tipo_ativo="fii", operacao="venda", quantidade=10.0, valor_unitario=85.0),
+        Transaction(data="10/08/2026", ticker="XPSF11", tipo_ativo="fii", operacao="compra", quantidade=100.0, valor_unitario=8.0),
+        Transaction(data="05/10/2026", ticker="XPSF11", tipo_ativo="fii", operacao="venda", quantidade=100.0, valor_unitario=8.5),
+    ]
+
+    divs = {
+        "IRIM11": [
+            {
+                "ticker": "IRIM11",
+                "data": "15/09/2026",
+                "mes_ano": "09/2026",
+                "dt": datetime(2026, 9, 15),
+                "timestamp": int(datetime(2026, 9, 15).timestamp()),
+                "amount": 0.90,
+                "tipo_provento": "rendimento",
+            },
+            {
+                "ticker": "IRIM11",
+                "data": "15/11/2026",
+                "mes_ano": "11/2026",
+                "dt": datetime(2026, 11, 15),
+                "timestamp": int(datetime(2026, 11, 15).timestamp()),
+                "amount": 0.95,
+                "tipo_provento": "rendimento",
+            },
+        ],
+        "XPSF11": [
+            {
+                "ticker": "XPSF11",
+                "data": "15/09/2026",
+                "mes_ano": "09/2026",
+                "dt": datetime(2026, 9, 15),
+                "timestamp": int(datetime(2026, 9, 15).timestamp()),
+                "amount": 0.08,
+                "tipo_provento": "rendimento",
+            },
+            {
+                "ticker": "XPSF11",
+                "data": "15/11/2026",
+                "mes_ano": "11/2026",
+                "dt": datetime(2026, 11, 15),
+                "timestamp": int(datetime(2026, 11, 15).timestamp()),
+                "amount": 0.09,
+                "tipo_provento": "rendimento",
+            },
+        ],
+    }
+
+    payments, stats = calculate_historical_dividends(txs, divs)
+    assert len(payments) == 2
+    assert set(stats.keys()) == {"09/2026"}
+    assert "11/2026" not in stats
+
+    by_tkr = {p["ticker"]: p for p in payments}
+    assert by_tkr["IRIM11"]["qtd"] == pytest.approx(10.0)
+    assert by_tkr["IRIM11"]["total_liquido"] == pytest.approx(9.00)
+    assert by_tkr["XPSF11"]["qtd"] == pytest.approx(100.0)
+    assert by_tkr["XPSF11"]["total_liquido"] == pytest.approx(8.00)
+    assert stats["09/2026"]["total_liquido"] == pytest.approx(17.00)
+
+
+def test_excel_roundtrip_e_merge_proventos(tmp_path):
+    """
+    Valida gravação, leitura, ausência de duplicatas, preservação de linha Manual = 'sim'
+    e enriquecimento de metadados em linhas automáticas na aba 'proventos'.
+    """
+    excel_file = tmp_path / "teste_proventos.xlsx"
+
+    lote_inicial = {
+        "PETR4": [
+            {
+                "ticker": "PETR4",
+                "data": "20/03/2026",
+                "mes_ano": "03/2026",
+                "dt": datetime(2026, 3, 20),
+                "timestamp": int(datetime(2026, 3, 20).timestamp()),
+                "valor_bruto": 1.50,
+                "tipo_provento": "dividendo",
+                "cnpj_fonte": "",
+                "empresa_fonte": "",
+            }
+        ],
+        "ITUB4": [
+            {
+                "ticker": "ITUB4",
+                "data": "01/04/2026",
+                "mes_ano": "04/2026",
+                "dt": datetime(2026, 4, 1),
+                "timestamp": int(datetime(2026, 4, 1).timestamp()),
+                "valor_bruto": 0.20,
+                "tipo_provento": "jcp",
+                "cnpj_fonte": "60.872.504/0001-23",
+                "empresa_fonte": "ITAU UNIBANCO HOLDING S.A.",
+            }
+        ],
+        "MXRF11": [
+            {
+                "ticker": "MXRF11",
+                "data": "15/04/2026",
+                "mes_ano": "04/2026",
+                "dt": datetime(2026, 4, 15),
+                "timestamp": int(datetime(2026, 4, 15).timestamp()),
+                "valor_bruto": 0.11,
+                "tipo_provento": "rendimento",
+                "manual": "sim",
+            }
+        ],
+    }
+
+    adicionados_1 = save_dividends_to_excel(lote_inicial, str(excel_file))
+    assert adicionados_1 == 3
+
+    # Salvar novamente o mesmo lote não deve duplicar
+    adicionados_2 = save_dividends_to_excel(lote_inicial, str(excel_file))
+    assert adicionados_2 == 0
+
+    carregados = load_dividends_from_excel(str(excel_file))
+    assert set(carregados.keys()) == {"PETR4", "ITUB4", "MXRF11"}
+
+    ev_itub = carregados["ITUB4"][0]
+    assert ev_itub["dt"] == datetime(2026, 4, 1)
+    assert ev_itub["timestamp"] == int(datetime(2026, 4, 1).timestamp())
+    assert ev_itub["tipo_provento"] == "jcp"
+    assert ev_itub["valor_bruto"] == pytest.approx(0.20)
+    assert ev_itub["irrf"] == pytest.approx(0.03)
+    assert ev_itub["valor_liquido"] == pytest.approx(0.17)
+    assert ev_itub["cnpj_fonte"] == "60.872.504/0001-23"
+    assert ev_itub["empresa_fonte"] == "ITAU UNIBANCO HOLDING S.A."
+    assert ev_itub["manual"] == "não"
+
+    ev_mxrf = carregados["MXRF11"][0]
+    assert ev_mxrf["manual"] == "sim"
+    assert ev_mxrf["valor_liquido"] == pytest.approx(0.11)
+
+    # Novo sync automático: tenta sobrescrever MXRF11 manual e enriquece PETR4 automático
+    lote_sync = {
+        "MXRF11": [
+            {
+                "ticker": "MXRF11",
+                "data": "15/04/2026",
+                "mes_ano": "04/2026",
+                "dt": datetime(2026, 4, 15),
+                "timestamp": int(datetime(2026, 4, 15).timestamp()),
+                "valor_bruto": 0.09,
+                "tipo_provento": "rendimento",
+                "cnpj_fonte": "99.999.999/0001-99",
+                "empresa_fonte": "FUNDO SOBRESCRITO",
+                "manual": "não",
+            }
+        ],
+        "PETR4": [
+            {
+                "ticker": "PETR4",
+                "data": "20/03/2026",
+                "mes_ano": "03/2026",
+                "dt": datetime(2026, 3, 20),
+                "timestamp": int(datetime(2026, 3, 20).timestamp()),
+                "valor_bruto": 1.50,
+                "tipo_provento": "jcp",
+                "cnpj_fonte": "33.000.167/0001-01",
+                "empresa_fonte": "PETROLEO BRASILEIRO S.A. PETROBRAS",
+            }
+        ],
+    }
+
+    adicionados_3 = save_dividends_to_excel(lote_sync, str(excel_file))
+    assert adicionados_3 == 0
+
+    recarregados = load_dividends_from_excel(str(excel_file))
+    assert len(recarregados["MXRF11"]) == 1
+    assert recarregados["MXRF11"][0]["manual"] == "sim"
+    assert recarregados["MXRF11"][0]["valor_bruto"] == pytest.approx(0.11)
+    assert recarregados["MXRF11"][0]["empresa_fonte"] == ""
+
+    assert len(recarregados["PETR4"]) == 1
+    assert recarregados["PETR4"][0]["tipo_provento"] == "jcp"
+    assert recarregados["PETR4"][0]["irrf"] == pytest.approx(0.225)
+    assert recarregados["PETR4"][0]["valor_liquido"] == pytest.approx(1.275)
+    assert recarregados["PETR4"][0]["cnpj_fonte"] == "33.000.167/0001-01"
+    assert recarregados["PETR4"][0]["empresa_fonte"] == "PETROLEO BRASILEIRO S.A. PETROBRAS"
+
+
+def test_invest_context_busca_proventos_de_ativos_zerados(tmp_path, monkeypatch):
+    """
+    Valida que InvestContext consulta tickers históricos (incluindo ativos encerrados
+    IRIM11 e XPSF11), persiste na aba 'proventos' e reutiliza o cache do Excel em novas sessões.
+    """
+    from invest_ai.agent import deps as deps_module
+
+    excel_file = tmp_path / "carteira_encerrados.xlsx"
+    txs = [
+        Transaction(data="10/08/2026", ticker="IRIM11", tipo_ativo="fii", operacao="compra", quantidade=10.0, valor_unitario=80.0, valor_total=800.0),
+        Transaction(data="05/10/2026", ticker="IRIM11", tipo_ativo="fii", operacao="venda", quantidade=10.0, valor_unitario=84.0, valor_total=840.0),
+        Transaction(data="10/08/2026", ticker="XPSF11", tipo_ativo="fii", operacao="compra", quantidade=100.0, valor_unitario=8.0, valor_total=800.0),
+        Transaction(data="05/10/2026", ticker="XPSF11", tipo_ativo="fii", operacao="venda", quantidade=100.0, valor_unitario=8.4, valor_total=840.0),
+        Transaction(data="10/08/2026", ticker="HGLG11", tipo_ativo="fii", operacao="compra", quantidade=5.0, valor_unitario=160.0, valor_total=800.0),
+    ]
+    salvas, _ = save_transactions_batch_to_excel(txs, filepath=str(excel_file))
+    assert salvas == 5
+
+    tickers_consultados = []
+
+    def fake_fetch_all_dividends(tickers):
+        tickers_consultados.extend(tickers)
+        return {
+            "IRIM11": [
+                {
+                    "ticker": "IRIM11",
+                    "data": "15/09/2026",
+                    "mes_ano": "09/2026",
+                    "dt": datetime(2026, 9, 15),
+                    "timestamp": int(datetime(2026, 9, 15).timestamp()),
+                    "valor_bruto": 0.90,
+                    "tipo_provento": "rendimento",
+                }
+            ],
+            "XPSF11": [
+                {
+                    "ticker": "XPSF11",
+                    "data": "15/09/2026",
+                    "mes_ano": "09/2026",
+                    "dt": datetime(2026, 9, 15),
+                    "timestamp": int(datetime(2026, 9, 15).timestamp()),
+                    "valor_bruto": 0.08,
+                    "tipo_provento": "rendimento",
+                }
+            ],
+            "HGLG11": [
+                {
+                    "ticker": "HGLG11",
+                    "data": "15/09/2026",
+                    "mes_ano": "09/2026",
+                    "dt": datetime(2026, 9, 15),
+                    "timestamp": int(datetime(2026, 9, 15).timestamp()),
+                    "valor_bruto": 1.10,
+                    "tipo_provento": "rendimento",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(deps_module, "fetch_all_dividends", fake_fetch_all_dividends)
+
+    ctx1 = InvestContext(excel_path=str(excel_file))
+    pagamentos1, stats1 = ctx1.obter_proventos_historicos()
+
+    assert {"IRIM11", "XPSF11", "HGLG11"}.issubset(set(tickers_consultados))
+    assert len(pagamentos1) == 3
+    assert stats1["09/2026"]["total_liquido"] == pytest.approx(22.50)  # 9.0 + 8.0 + 5.5
+
+    # Confirma persistência na aba 'proventos'
+    salvos_excel = load_dividends_from_excel(str(excel_file))
+    assert {"IRIM11", "XPSF11", "HGLG11"} == set(salvos_excel.keys())
+
+    # Segunda sessão não deve chamar fetch_all_dividends ao carregar do cache em Excel
+    def fail_if_called(tickers):
+        pytest.fail(f"fetch_all_dividends não deveria ser chamado com cache no Excel: {tickers}")
+
+    monkeypatch.setattr(deps_module, "fetch_all_dividends", fail_if_called)
+
+    ctx2 = InvestContext(excel_path=str(excel_file))
+    pagamentos2, stats2 = ctx2.obter_proventos_historicos()
+    assert len(pagamentos2) == 3
+    assert stats2["09/2026"]["total_liquido"] == pytest.approx(22.50)
