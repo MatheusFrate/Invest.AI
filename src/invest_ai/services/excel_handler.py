@@ -603,6 +603,7 @@ def save_dividends_to_excel(
 
     by_key: Dict[Tuple[str, str, str, str], Dict] = {}
     by_dates_ticker: Dict[Tuple[str, str, str], List[Dict]] = {}
+    manuals_by_ticker: Dict[str, List[Dict]] = {}
 
     for row_idx, row in enumerate(ws.iter_rows(values_only=True, min_row=2), 2):
         if not any(row):
@@ -622,6 +623,8 @@ def save_dividends_to_excel(
             "row_idx": row_idx,
             "data_com": r_data_com,
             "data_pagamento": r_data_pgto,
+            "dt_com": parse_date(r_data_com),
+            "dt_pgto": parse_date(r_data_pgto),
             "ticker": r_ticker,
             "tipo": r_tipo,
             "bruto": r_bruto if r_bruto is not None else 0.0,
@@ -631,6 +634,8 @@ def save_dividends_to_excel(
         }
         by_key[(r_data_com, r_data_pgto, r_ticker, r_tipo)] = info
         by_dates_ticker.setdefault((r_data_com, r_data_pgto, r_ticker), []).append(info)
+        if r_manual == "sim":
+            manuals_by_ticker.setdefault(r_ticker, []).append(info)
 
     novos_adicionados = 0
     atualizados = 0
@@ -690,6 +695,16 @@ def save_dividends_to_excel(
             ):
                 continue
 
+            if manual_in != "sim" and any(
+                abs(item["bruto"] - unit_bruto) <= 1e-4
+                and (
+                    (item["dt_pgto"] and abs((dt_pgto - item["dt_pgto"]).days) <= 15)
+                    or (item["dt_com"] and abs((dt_com - item["dt_com"]).days) <= 15)
+                )
+                for item in manuals_by_ticker.get(tkr, [])
+            ):
+                continue
+
             # Enriquecimento automático: dividendo -> jcp para o mesmo evento
             auto_div = next(
                 (
@@ -740,6 +755,8 @@ def save_dividends_to_excel(
                 "row_idx": ws.max_row,
                 "data_com": data_com_fmt,
                 "data_pagamento": data_pgto_fmt,
+                "dt_com": dt_com,
+                "dt_pgto": dt_pgto,
                 "ticker": tkr,
                 "tipo": tipo,
                 "bruto": unit_bruto,
@@ -749,6 +766,8 @@ def save_dividends_to_excel(
             }
             by_key[key] = info_nova
             by_dates_ticker.setdefault((data_com_fmt, data_pgto_fmt, tkr), []).append(info_nova)
+            if manual_in == "sim":
+                manuals_by_ticker.setdefault(tkr, []).append(info_nova)
             novos_adicionados += 1
 
     if novos_adicionados > 0 or atualizados > 0 or sheet_created:

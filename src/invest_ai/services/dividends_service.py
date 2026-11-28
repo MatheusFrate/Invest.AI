@@ -201,6 +201,76 @@ def _b3_get_json(endpoint: str, payload: Dict) -> object:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _inferir_classe_acao_por_ticker(ticker: str) -> str:
+    clean = (ticker or "").strip().upper()
+    if clean.endswith("3"):
+        return "ON"
+    if clean.endswith(("4", "5", "6", "7", "8")):
+        return "PN"
+    if clean.endswith("11"):
+        return "UNT"
+    return ""
+
+
+def _inferir_classe_acao_por_isin(isin: object) -> str:
+    raw = str(isin or "").strip().upper()
+    if "ACNOR" in raw:
+        return "ON"
+    if "ACNPR" in raw:
+        return "PN"
+    if "CDA" in raw:
+        return "UNT"
+    return ""
+
+
+def _inferir_classe_acao_por_typestock(type_stock: object) -> str:
+    raw = str(type_stock or "").strip().upper()
+    if raw == "ON":
+        return "ON"
+    if raw.startswith("PN"):
+        return "PN"
+    if raw == "UNT":
+        return "UNT"
+    return ""
+
+
+def _filtrar_e_deduplicar_eventos_b3(ticker: str, eventos: List[Dict]) -> List[Dict]:
+    """
+    Filtra eventos da B3 pela classe da ação do ticker (ON/PN/UNT quando disponível)
+    e remove duplicidades entre GetListedSupplementCompany e GetListedCashDividends,
+    preservando entradas que possuem data_pagamento preenchida.
+    """
+    classe_alvo = _inferir_classe_acao_por_ticker(ticker)
+    if classe_alvo and any(ev.get("classe_acao") == classe_alvo for ev in eventos):
+        filtrados = [
+            ev for ev in eventos
+            if ev.get("classe_acao") in (classe_alvo, "")
+        ]
+    else:
+        filtrados = list(eventos)
+
+    com_pgto_chaves = {
+        (ev["data_com"], ev["tipo_provento"], round(float(ev["rate"]), 6))
+        for ev in filtrados
+        if str(ev.get("data_pagamento") or "").strip()
+    }
+
+    dedup: List[Dict] = []
+    vistos: set = set()
+    for ev in filtrados:
+        pgto = str(ev.get("data_pagamento") or "").strip()
+        chave_base = (ev["data_com"], ev["tipo_provento"], round(float(ev["rate"]), 6))
+        if not pgto and chave_base in com_pgto_chaves:
+            continue
+        chave_completa = (*chave_base, pgto)
+        if chave_completa in vistos:
+            continue
+        vistos.add(chave_completa)
+        dedup.append(ev)
+
+    return dedup
+
+
 def _consultar_metadados_proventos_b3(ticker: str) -> Dict:
     """
     Consulta metadados da empresa e histórico de proventos na B3 para classificar
@@ -255,6 +325,9 @@ def _consultar_metadados_proventos_b3(ticker: str) -> Dict:
                             "data_pagamento": dt_pgto.strftime("%d/%m/%Y") if dt_pgto else "",
                             "rate": rate,
                             "tipo_provento": _normalizar_rotulo_provento(item.get("label"), clean),
+                            "classe_acao": _inferir_classe_acao_por_isin(
+                                item.get("isinCode") or item.get("assetIssued")
+                            ),
                         })
         except Exception:
             pass
@@ -282,6 +355,7 @@ def _consultar_metadados_proventos_b3(ticker: str) -> Dict:
                             "data_pagamento": dt_pgto.strftime("%d/%m/%Y") if dt_pgto else "",
                             "rate": rate,
                             "tipo_provento": _normalizar_rotulo_provento(item.get("corporateAction"), clean),
+                            "classe_acao": _inferir_classe_acao_por_typestock(item.get("typeStock")),
                         })
             except Exception:
                 pass
@@ -295,21 +369,25 @@ def _consultar_metadados_proventos_b3(ticker: str) -> Dict:
     return info
 
 
-def _classificar_evento_yahoo_com_b3(
+def _resolver_eventos_yahoo_com_b3(
     ticker: str, dt_yahoo: datetime, amount_yahoo: float, b3_info: Dict
-) -> Tuple[str, str, str, str, str]:
+) -> List[Tuple[str, str, str, str, str, float]]:
     """
-    Faz o casamento de um evento do Yahoo Finance com os proventos da B3
-    por janela de data e valor unitário bruto, retornando:
-    (tipo_provento, cnpj_fonte, empresa_fonte, data_com, data_pagamento).
+    Faz o casamento de um evento do Yahoo Finance com os proventos da B3.
+    Quando o Yahoo agrega múltiplas parcelas da mesma Data Com em um único valor,
+    desmembra nos eventos individuais da B3 com suas respectivas datas de pagamento
+    e tipos (Dividendo, JCP, Rendimento).
+    Retorna lista de (tipo_provento, cnpj_fonte, empresa_fonte, data_com, data_pagamento, valor_bruto).
     """
     cnpj = str(b3_info.get("cnpj", "") or "")
     empresa = str(b3_info.get("empresa", "") or "")
     fallback_data = dt_yahoo.strftime("%d/%m/%Y")
-    eventos = b3_info.get("eventos") or []
+    eventos_brutos = b3_info.get("eventos") or []
 
-    if not eventos:
-        return _inferir_tipo_provento_padrao(ticker), cnpj, empresa, fallback_data, fallback_data
+    if not eventos_brutos:
+        return [(_inferir_tipo_provento_padrao(ticker), cnpj, empresa, fallback_data, fallback_data, amount_yahoo)]
+
+    eventos = _filtrar_e_deduplicar_eventos_b3(ticker, eventos_brutos)
 
     melhores_data_taxa = []
     for ev in eventos:
@@ -324,7 +402,36 @@ def _classificar_evento_yahoo_com_b3(
         melhor_ev = melhores_data_taxa[0][2]
         data_com = str(melhor_ev.get("data_com") or "").strip() or fallback_data
         data_pgto = str(melhor_ev.get("data_pagamento") or "").strip() or fallback_data
-        return melhor_ev["tipo_provento"], cnpj, empresa, data_com, data_pgto
+        return [(melhor_ev["tipo_provento"], cnpj, empresa, data_com, data_pgto, amount_yahoo)]
+
+    # Desmembramento: Yahoo frequentemente agrega parcelas diferentes da mesma Data Com
+    grupos_por_data_com: Dict[str, List[Dict]] = {}
+    for ev in eventos:
+        if abs((dt_yahoo - ev["dt"]).days) <= 10:
+            grupos_por_data_com.setdefault(ev["data_com"], []).append(ev)
+
+    grupos_casados = []
+    for data_com_chave, grupo in grupos_por_data_com.items():
+        if len(grupo) < 2:
+            continue
+        soma_grupo = sum(float(ev["rate"]) for ev in grupo)
+        tol_soma = max(0.002, soma_grupo * 0.02)
+        diff_soma = abs(amount_yahoo - soma_grupo)
+        if diff_soma <= tol_soma:
+            diff_dias = abs((dt_yahoo - grupo[0]["dt"]).days)
+            grupos_casados.append((diff_dias, diff_soma, data_com_chave, grupo))
+
+    if grupos_casados:
+        grupos_casados.sort(key=lambda item: (item[0], item[1]))
+        _, _, data_com_casada, grupo_casado = grupos_casados[0]
+        desmembrados: List[Tuple[str, str, str, str, str, float]] = []
+        for ev in grupo_casado:
+            data_com = str(ev.get("data_com") or "").strip() or data_com_casada or fallback_data
+            data_pgto = str(ev.get("data_pagamento") or "").strip() or fallback_data
+            desmembrados.append(
+                (ev["tipo_provento"], cnpj, empresa, data_com, data_pgto, round(float(ev["rate"]), 6))
+            )
+        return desmembrados
 
     # Fallback para pagamentos mensais recorrentes (ex.: JCP mensal com mesma taxa)
     tipos_taxa_exata = {
@@ -333,9 +440,20 @@ def _classificar_evento_yahoo_com_b3(
         if abs(amount_yahoo - ev["rate"]) <= max(0.0005, ev["rate"] * 0.01)
     }
     if len(tipos_taxa_exata) == 1:
-        return next(iter(tipos_taxa_exata)), cnpj, empresa, fallback_data, fallback_data
+        return [(next(iter(tipos_taxa_exata)), cnpj, empresa, fallback_data, fallback_data, amount_yahoo)]
 
-    return _inferir_tipo_provento_padrao(ticker), cnpj, empresa, fallback_data, fallback_data
+    return [(_inferir_tipo_provento_padrao(ticker), cnpj, empresa, fallback_data, fallback_data, amount_yahoo)]
+
+
+def _classificar_evento_yahoo_com_b3(
+    ticker: str, dt_yahoo: datetime, amount_yahoo: float, b3_info: Dict
+) -> Tuple[str, str, str, str, str]:
+    """
+    Wrapper de compatibilidade que retorna apenas a primeira classificação B3
+    no formato (tipo_provento, cnpj_fonte, empresa_fonte, data_com, data_pagamento).
+    """
+    primeiro = _resolver_eventos_yahoo_com_b3(ticker, dt_yahoo, amount_yahoo, b3_info)[0]
+    return primeiro[0], primeiro[1], primeiro[2], primeiro[3], primeiro[4]
 
 
 def get_dividends_for_ticker(ticker: str) -> List[Dict]:
@@ -366,24 +484,29 @@ def get_dividends_for_ticker(ticker: str) -> List[Dict]:
                 dt = datetime.fromtimestamp(ts)
                 amt_bruto = float(item.get("amount", 0.0))
                 if amt_bruto > 0:
-                    tipo_provento, cnpj_fonte, empresa_fonte, data_com, data_pagamento = _classificar_evento_yahoo_com_b3(
-                        clean, dt, amt_bruto, b3_info
-                    )
-                    dt_pgto = parse_date(data_pagamento) or dt
-                    evento_norm = normalizar_evento_provento({
-                        "ticker": clean,
-                        "data_com": data_com,
-                        "data_pagamento": data_pagamento,
-                        "data": dt_pgto.strftime("%d/%m/%Y"),
-                        "mes_ano": dt_pgto.strftime("%m/%Y"),
-                        "dt": dt_pgto,
-                        "timestamp": int(dt_pgto.timestamp()),
-                        "valor_bruto": amt_bruto,
-                        "tipo_provento": tipo_provento,
-                        "cnpj_fonte": cnpj_fonte,
-                        "empresa_fonte": empresa_fonte,
-                    }, clean)
-                    result.append(evento_norm)
+                    for (
+                        tipo_provento,
+                        cnpj_fonte,
+                        empresa_fonte,
+                        data_com,
+                        data_pagamento,
+                        valor_bruto_item,
+                    ) in _resolver_eventos_yahoo_com_b3(clean, dt, amt_bruto, b3_info):
+                        dt_pgto = parse_date(data_pagamento) or dt
+                        evento_norm = normalizar_evento_provento({
+                            "ticker": clean,
+                            "data_com": data_com,
+                            "data_pagamento": data_pagamento,
+                            "data": dt_pgto.strftime("%d/%m/%Y"),
+                            "mes_ano": dt_pgto.strftime("%m/%Y"),
+                            "dt": dt_pgto,
+                            "timestamp": int(dt_pgto.timestamp()),
+                            "valor_bruto": valor_bruto_item,
+                            "tipo_provento": tipo_provento,
+                            "cnpj_fonte": cnpj_fonte,
+                            "empresa_fonte": empresa_fonte,
+                        }, clean)
+                        result.append(evento_norm)
 
             result.sort(key=lambda x: x["timestamp"], reverse=True)
             return result

@@ -731,6 +731,46 @@ def test_excel_roundtrip_e_merge_proventos(tmp_path):
     assert recarregados["PETR4"][0]["cnpj_fonte"] == "33.000.167/0001-01"
     assert recarregados["PETR4"][0]["empresa_fonte"] == "PETROLEO BRASILEIRO S.A. PETROBRAS"
 
+    # Registro manual com Data Com e Data Pagamento corrigidas (ex.: FII) não deve ser duplicado pelo fallback do Yahoo
+    adicionados_4 = save_dividends_to_excel(
+        {
+            "IRIM11": [
+                {
+                    "ticker": "IRIM11",
+                    "data_com": "09/10/2026",
+                    "data_pagamento": "19/10/2026",
+                    "valor_bruto": 0.75,
+                    "tipo_provento": "rendimento",
+                    "manual": "sim",
+                }
+            ]
+        },
+        str(excel_file),
+    )
+    assert adicionados_4 == 1
+
+    adicionados_5 = save_dividends_to_excel(
+        {
+            "IRIM11": [
+                {
+                    "ticker": "IRIM11",
+                    "data_com": "13/10/2026",
+                    "data_pagamento": "13/10/2026",
+                    "valor_bruto": 0.75,
+                    "tipo_provento": "rendimento",
+                    "manual": "não",
+                }
+            ]
+        },
+        str(excel_file),
+    )
+    assert adicionados_5 == 0
+    finais = load_dividends_from_excel(str(excel_file))
+    assert len(finais["IRIM11"]) == 1
+    assert finais["IRIM11"][0]["data_com"] == "09/10/2026"
+    assert finais["IRIM11"][0]["data_pagamento"] == "19/10/2026"
+    assert finais["IRIM11"][0]["manual"] == "sim"
+
 
 def test_invest_context_busca_proventos_de_ativos_zerados(tmp_path, monkeypatch):
     """
@@ -968,3 +1008,104 @@ def test_get_dividends_for_ticker_extrai_data_com_e_data_pagamento_b3(monkeypatc
     assert ev_fallback["data_pagamento"] == "10/03/2026"
     assert ev_fallback["data"] == "10/03/2026"
     assert ev_fallback["mes_ano"] == "03/2026"
+
+
+def test_get_dividends_for_ticker_desmembra_evento_agregado_yahoo_com_b3(monkeypatch):
+    """
+    Garante que quando o Yahoo Finance agrega múltiplas parcelas da mesma Data Com
+    (ex.: PETR4 em 24/08/2026 = 1.348143), o sistema desmembra nas parcelas oficiais
+    da B3 (filtrando classe PN/ON e deduplicando sem paymentDate) com seus tipos e datas.
+    """
+    import json
+    from datetime import datetime
+    from invest_ai.services import dividends_service
+
+    dividends_service._B3_CORPORATE_CACHE.clear()
+
+    ts_24_08 = str(int(datetime(2026, 8, 24).timestamp()))
+    yahoo_payload = {
+        "chart": {
+            "result": [
+                {
+                    "events": {
+                        "dividends": {
+                            ts_24_08: {"amount": 1.348143, "date": int(ts_24_08)},
+                        }
+                    }
+                }
+            ]
+        }
+    }
+    b3_initial_payload = {
+        "results": [
+            {
+                "issuingCompany": "PETR",
+                "companyName": "PETROLEO BRASILEIRO S.A. PETROBRAS",
+                "tradingName": "PETROBRAS",
+                "cnpj": "33000167000101",
+            }
+        ]
+    }
+    b3_supp_payload = [
+        {
+            "cashDividends": [
+                # Parcelas ON (devem ser ignoradas para PETR4)
+                {"assetIssued": "BRPETRACNOR9", "isinCode": "BRPETRACNOR9", "label": "DIVIDENDO", "lastDatePrior": "21/08/2026", "paymentDate": "21/12/2026", "rate": "0,47156696000"},
+                {"assetIssued": "BRPETRACNOR9", "isinCode": "BRPETRACNOR9", "label": "JRS CAP PROPRIO", "lastDatePrior": "21/08/2026", "paymentDate": "23/11/2026", "rate": "0,67407131000"},
+                {"assetIssued": "BRPETRACNOR9", "isinCode": "BRPETRACNOR9", "label": "JRS CAP PROPRIO", "lastDatePrior": "21/08/2026", "paymentDate": "21/12/2026", "rate": "0,20250435000"},
+                # Parcelas PN (PETR4)
+                {"assetIssued": "BRPETRACNPR6", "isinCode": "BRPETRACNPR6", "label": "DIVIDENDO", "lastDatePrior": "21/08/2026", "paymentDate": "21/12/2026", "rate": "0,47156696000"},
+                {"assetIssued": "BRPETRACNPR6", "isinCode": "BRPETRACNPR6", "label": "JRS CAP PROPRIO", "lastDatePrior": "21/08/2026", "paymentDate": "23/11/2026", "rate": "0,67407131000"},
+                {"assetIssued": "BRPETRACNPR6", "isinCode": "BRPETRACNPR6", "label": "JRS CAP PROPRIO", "lastDatePrior": "21/08/2026", "paymentDate": "21/12/2026", "rate": "0,20250435000"},
+            ]
+        }
+    ]
+    # GetListedCashDividends repete os mesmos valores sem paymentDate
+    b3_cash_payload = {
+        "results": [
+            {"typeStock": "PN", "corporateAction": "DIVIDENDO", "lastDatePriorEx": "21/08/2026", "paymentDate": "", "valueCash": "0,47156696"},
+            {"typeStock": "PN", "corporateAction": "JRS CAP PROPRIO", "lastDatePriorEx": "21/08/2026", "paymentDate": "", "valueCash": "0,67407131"},
+            {"typeStock": "PN", "corporateAction": "JRS CAP PROPRIO", "lastDatePriorEx": "21/08/2026", "paymentDate": "", "valueCash": "0,20250435"},
+        ]
+    }
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._body = json.dumps(payload).encode("utf-8")
+
+        def read(self):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=6):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "finance.yahoo.com" in url:
+            return FakeResp(yahoo_payload)
+        if "GetInitialCompanies" in url:
+            return FakeResp(b3_initial_payload)
+        if "GetListedSupplementCompany" in url:
+            return FakeResp(b3_supp_payload)
+        if "GetListedCashDividends" in url:
+            return FakeResp(b3_cash_payload)
+        raise AssertionError(f"URL inesperada: {url}")
+
+    monkeypatch.setattr(dividends_service.urllib.request, "urlopen", fake_urlopen)
+    eventos = dividends_service.get_dividends_for_ticker("PETR4")
+    assert len(eventos) == 3
+    assert all(ev["data_com"] == "21/08/2026" for ev in eventos)
+
+    pgto_nov = [ev for ev in eventos if ev["data_pagamento"] == "23/11/2026"]
+    pgto_dez = [ev for ev in eventos if ev["data_pagamento"] == "21/12/2026"]
+    assert len(pgto_nov) == 1
+    assert pgto_nov[0]["tipo_provento"] == "jcp"
+    assert pgto_nov[0]["valor_bruto"] == pytest.approx(0.674071, abs=1e-5)
+
+    assert len(pgto_dez) == 2
+    tipos_dez = {ev["tipo_provento"] for ev in pgto_dez}
+    assert tipos_dez == {"dividendo", "jcp"}
+    assert sum(ev["valor_bruto"] for ev in eventos) == pytest.approx(1.348143, abs=1e-5)
