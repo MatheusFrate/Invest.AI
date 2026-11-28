@@ -14,7 +14,12 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
 from invest_ai.core.engine import InvestmentEngine, Transaction
 from invest_ai.services.quotes_service import fetch_all_quotes
-from invest_ai.services.dividends_service import fetch_all_dividends, calculate_historical_dividends
+from invest_ai.services.dividends_service import (
+    fetch_all_dividends,
+    calculate_historical_dividends,
+    extrair_tickers_historicos,
+    parse_date,
+)
 from invest_ai.ui.charts import (
     create_allocation_by_class_figure,
     create_allocation_by_ticker_figure,
@@ -32,6 +37,8 @@ from invest_ai.services.excel_handler import (
     delete_transaction_from_excel,
     load_paid_darfs,
     record_paid_darf,
+    load_dividends_from_excel,
+    save_dividends_to_excel,
     DEFAULT_EXCEL_PATH
 )
 
@@ -121,6 +128,10 @@ class InvestApp(ctk.CTk):
         self.rentab_sort_reverse = True
         self.vendas_filter_ano = "Todos"
         self.proventos_filter_ano = "Todos"
+        self.proventos_mes_sort_col = "mes"
+        self.proventos_mes_sort_reverse = True
+        self.proventos_detalhe_sort_col = "data_pagamento"
+        self.proventos_detalhe_sort_reverse = True
         self.historico_sort_col = "id"
         self.historico_sort_reverse = False
         self.historico_filter_text = ""
@@ -1055,10 +1066,19 @@ class InvestApp(ctk.CTk):
 
         month_cols = ("mes", "total_recebido", "ativos_pagadores", "yield_mes")
         self.tree_proventos_mes = ttk.Treeview(tbl_month_container, columns=month_cols, show="headings", selectmode="browse", height=4)
-        self.tree_proventos_mes.heading("mes", text="Mês/Ano")
-        self.tree_proventos_mes.heading("total_recebido", text="Total Recebido (R$)")
-        self.tree_proventos_mes.heading("ativos_pagadores", text="Qtd Ativos Pagadores")
-        self.tree_proventos_mes.heading("yield_mes", text="Yield no Mês (%)")
+        proventos_mes_headings = {
+            "mes": "Mês/Ano",
+            "total_recebido": "Total Recebido (R$)",
+            "ativos_pagadores": "Qtd Ativos Pagadores",
+            "yield_mes": "Yield no Mês (%)",
+        }
+        for col_id, col_title in proventos_mes_headings.items():
+            suf = " ▼" if col_id == "mes" else " ↕"
+            self.tree_proventos_mes.heading(
+                col_id,
+                text=f"{col_title}{suf}",
+                command=lambda c=col_id: self._sort_proventos_mes(c),
+            )
 
         self.tree_proventos_mes.column("mes", anchor="center", width=120, minwidth=110)
         self.tree_proventos_mes.column("total_recebido", anchor="e", width=150, minwidth=110)
@@ -1086,22 +1106,37 @@ class InvestApp(ctk.CTk):
         tbl_divs_container = self._create_table_card(frame, height=160)
         tbl_divs_container.grid(row=6, column=0, sticky="nsew")
 
-        div_cols = ("data", "ticker", "qtd_cotas", "valor_cota", "total_pago")
+        div_cols = ("data_pagamento", "data_com", "ticker", "tipo_provento", "qtd_cotas", "valor_bruto", "irrf", "total_pago")
         self.tree_proventos_detalhe = ttk.Treeview(tbl_divs_container, columns=div_cols, show="headings", selectmode="browse", height=6)
-        self.tree_proventos_detalhe.heading("data", text="Data / Mês")
-        self.tree_proventos_detalhe.heading("ticker", text="Ativo / Cota")
-        self.tree_proventos_detalhe.heading("qtd_cotas", text="Qtd Cotas")
-        self.tree_proventos_detalhe.heading("valor_cota", text="Provento / Cota")
-        self.tree_proventos_detalhe.heading("total_pago", text="Total Recebido")
+        proventos_detalhe_headings = {
+            "data_pagamento": "Data Pgto",
+            "data_com": "Data Com",
+            "ticker": "Ativo / Cota",
+            "tipo_provento": "Tipo",
+            "qtd_cotas": "Qtd Cotas",
+            "valor_bruto": "Total Bruto",
+            "irrf": "IRRF (15%)",
+            "total_pago": "Líquido Recebido",
+        }
+        for col_id, col_title in proventos_detalhe_headings.items():
+            suf = " ▼" if col_id == "data_pagamento" else " ↕"
+            self.tree_proventos_detalhe.heading(
+                col_id,
+                text=f"{col_title}{suf}",
+                command=lambda c=col_id: self._sort_proventos_detalhe(c),
+            )
 
-        self.tree_proventos_detalhe.column("data", anchor="center", width=120, minwidth=110)
-        self.tree_proventos_detalhe.column("ticker", anchor="center", width=120, minwidth=110)
-        self.tree_proventos_detalhe.column("qtd_cotas", anchor="e", width=120, minwidth=110)
-        self.tree_proventos_detalhe.column("valor_cota", anchor="e", width=130, minwidth=110)
-        self.tree_proventos_detalhe.column("total_pago", anchor="e", width=140, minwidth=110)
+        self.tree_proventos_detalhe.column("data_pagamento", anchor="center", width=105, minwidth=95)
+        self.tree_proventos_detalhe.column("data_com", anchor="center", width=105, minwidth=95)
+        self.tree_proventos_detalhe.column("ticker", anchor="center", width=100, minwidth=90)
+        self.tree_proventos_detalhe.column("tipo_provento", anchor="center", width=115, minwidth=100)
+        self.tree_proventos_detalhe.column("qtd_cotas", anchor="e", width=95, minwidth=85)
+        self.tree_proventos_detalhe.column("valor_bruto", anchor="e", width=115, minwidth=100)
+        self.tree_proventos_detalhe.column("irrf", anchor="e", width=105, minwidth=95)
+        self.tree_proventos_detalhe.column("total_pago", anchor="e", width=130, minwidth=110)
 
         self._attach_tree_scrollbars(tbl_divs_container, self.tree_proventos_detalhe)
-        self._setup_tree_tags_and_context_menu(self.tree_proventos_detalhe, ticker_col_idx=1)
+        self._setup_tree_tags_and_context_menu(self.tree_proventos_detalhe, ticker_col_idx=2)
         self._register_empty_state(
             "proventos_detalhe",
             tbl_divs_container,
@@ -1961,12 +1996,11 @@ class InvestApp(ctk.CTk):
         # 3. Extrato Completo
         self._populate_historico_table()
 
-        # 4. Rentabilidade Total (Cota + Proventos)
-        if self.dividends_data:
-            self._last_dividends_calc = calculate_historical_dividends(
-                self.transactions, self.dividends_data
-            )
-        self._update_rentabilidade_view()
+        # 4. Proventos e Rentabilidade Total (Cota + Proventos)
+        proventos_salvos = load_dividends_from_excel(DEFAULT_EXCEL_PATH)
+        if proventos_salvos:
+            self.dividends_data = proventos_salvos
+        self._update_dividends_view()
 
     def _update_sync_status_label(self):
         if self.is_fetching_quotes or self.is_fetching_dividends:
@@ -2015,9 +2049,17 @@ class InvestApp(ctk.CTk):
 
         def task():
             res = self.engine.calculate()
-            tickers = list(res['wallet'].keys())
+            tickers_hist = extrair_tickers_historicos(self.transactions)
+            tickers_wallet = [t.strip().upper() for t in res["wallet"].keys() if t]
+            tickers = sorted(set(tickers_hist) | set(tickers_wallet))
             novos_proventos = fetch_all_dividends(tickers)
-            self.dividends_data.update(novos_proventos)
+            if novos_proventos:
+                save_dividends_to_excel(novos_proventos, DEFAULT_EXCEL_PATH)
+            recarregados = load_dividends_from_excel(DEFAULT_EXCEL_PATH)
+            if recarregados:
+                self.dividends_data = recarregados
+            else:
+                self.dividends_data.update(novos_proventos)
 
             self.after(0, self._on_dividends_fetched)
 
@@ -2028,6 +2070,51 @@ class InvestApp(ctk.CTk):
         self.btn_refresh_divs.configure(text="📡 Atualizar Proventos", state="normal")
         self._update_sync_status_label()
         self._update_dividends_view()
+
+    def _update_sort_headings(self, tree: ttk.Treeview, col_names: dict[str, str], active_col: str, reverse: bool) -> None:
+        """Atualiza os títulos das colunas de uma Treeview com setas indicativas de ordenação."""
+        for col_id, base_title in col_names.items():
+            if col_id == active_col:
+                arrow = " ▲" if not reverse else " ▼"
+                tree.heading(col_id, text=f"{base_title}{arrow}")
+            else:
+                tree.heading(col_id, text=f"{base_title} ↕")
+
+    def _sort_proventos_mes(self, col: str) -> None:
+        if self.proventos_mes_sort_col == col:
+            self.proventos_mes_sort_reverse = not self.proventos_mes_sort_reverse
+        else:
+            self.proventos_mes_sort_col = col
+            self.proventos_mes_sort_reverse = True
+
+        col_names = {
+            "mes": "Mês/Ano",
+            "total_recebido": "Total Recebido (R$)",
+            "ativos_pagadores": "Qtd Ativos Pagadores",
+            "yield_mes": "Yield no Mês (%)",
+        }
+        self._update_sort_headings(self.tree_proventos_mes, col_names, self.proventos_mes_sort_col, self.proventos_mes_sort_reverse)
+        self._populate_proventos_tables()
+
+    def _sort_proventos_detalhe(self, col: str) -> None:
+        if self.proventos_detalhe_sort_col == col:
+            self.proventos_detalhe_sort_reverse = not self.proventos_detalhe_sort_reverse
+        else:
+            self.proventos_detalhe_sort_col = col
+            self.proventos_detalhe_sort_reverse = col not in ("ticker", "tipo_provento")
+
+        col_names = {
+            "data_pagamento": "Data Pgto",
+            "data_com": "Data Com",
+            "ticker": "Ativo / Cota",
+            "tipo_provento": "Tipo",
+            "qtd_cotas": "Qtd Cotas",
+            "valor_bruto": "Total Bruto",
+            "irrf": "IRRF (15%)",
+            "total_pago": "Líquido Recebido",
+        }
+        self._update_sort_headings(self.tree_proventos_detalhe, col_names, self.proventos_detalhe_sort_col, self.proventos_detalhe_sort_reverse)
+        self._populate_proventos_tables()
 
     def _on_proventos_ano_filter_changed(self, value: str):
         self.proventos_filter_ano = value
@@ -2064,28 +2151,87 @@ class InvestApp(ctk.CTk):
 
         ano_filtro = self.proventos_filter_ano
         if ano_filtro != "Todos":
-            pagamentos_filtrados = [p for p in todos_pagamentos if str(p.get("data", "")).endswith(f"/{ano_filtro}")]
+            pagamentos_filtrados = [
+                p for p in todos_pagamentos
+                if str(p.get("data_pagamento") or p.get("data", "")).endswith(f"/{ano_filtro}")
+            ]
             stats_filtradas = {m: st for m, st in mensal_stats.items() if m.endswith(f"/{ano_filtro}")}
         else:
-            pagamentos_filtrados = todos_pagamentos
+            pagamentos_filtrados = list(todos_pagamentos)
             stats_filtradas = mensal_stats
+
+        def _detalhe_sort_key(p: dict):
+            col = self.proventos_detalhe_sort_col
+            if col == "data_pagamento":
+                dt = parse_date(str(p.get("data_pagamento") or p.get("data") or ""))
+                return dt if dt else datetime.fromtimestamp(p.get("timestamp", 0) or 0)
+            if col == "data_com":
+                dt = parse_date(str(p.get("data_com") or p.get("data_pagamento") or p.get("data") or ""))
+                return dt if dt else datetime.fromtimestamp(p.get("timestamp", 0) or 0)
+            if col == "ticker":
+                return str(p.get("ticker", "")).upper()
+            if col == "tipo_provento":
+                return str(p.get("tipo_provento", "")).lower()
+            if col == "qtd_cotas":
+                return float(p.get("qtd", 0.0) or 0.0)
+            if col == "valor_bruto":
+                return float(p.get("total_bruto", p.get("total", 0.0)) or 0.0)
+            if col == "irrf":
+                return float(p.get("total_irrf", 0.0) or 0.0)
+            if col == "total_pago":
+                return float(p.get("total_liquido", p.get("total", 0.0)) or 0.0)
+            return p.get("timestamp", 0)
+
+        pagamentos_filtrados.sort(key=_detalhe_sort_key, reverse=self.proventos_detalhe_sort_reverse)
 
         for idx, p in enumerate(pagamentos_filtrados):
             zebra = "even" if idx % 2 == 0 else "odd"
+            tipo_raw = str(p.get("tipo_provento", "")).strip().lower()
+            if tipo_raw == "jcp":
+                tipo_label = "JCP (15% IR)"
+            elif tipo_raw == "rendimento":
+                tipo_label = "Rendimento"
+            else:
+                tipo_label = "Dividendo"
+
+            total_bruto = float(p.get("total_bruto", p.get("total", 0.0)) or 0.0)
+            total_irrf = float(p.get("total_irrf", 0.0) or 0.0)
+            total_liquido = float(p.get("total_liquido", p.get("total", 0.0)) or 0.0)
+            str_irrf = f"-R$ {total_irrf:.2f}" if total_irrf > 0.0001 else "Isento"
+            data_pgto = p.get("data_pagamento") or p.get("data", "-")
+            data_com = p.get("data_com") or data_pgto
+
             self.tree_proventos_detalhe.insert("", "end", values=(
-                p["data"],
+                data_pgto,
+                data_com,
                 p["ticker"],
+                tipo_label,
                 f"{p['qtd']:g}",
-                f"R$ {p['unit']:.4f}",
-                f"R$ {p['total']:.2f}"
+                f"R$ {total_bruto:.2f}",
+                str_irrf,
+                f"R$ {total_liquido:.2f}",
             ), tags=(zebra, "profit"))
 
-        meses_ordenados = sorted(stats_filtradas.items(), key=lambda x: x[1]["timestamp"], reverse=True)
+        meses_cronologicos = sorted(stats_filtradas.items(), key=lambda x: x[1]["timestamp"], reverse=True)
         total_historico_recebido = sum(st["total"] for st in stats_filtradas.values())
 
-        meses_12m = meses_ordenados[:12]
+        meses_12m = meses_cronologicos[:12]
         total_12m = sum(st["total"] for _, st in meses_12m)
         total_investido_carteira = sum(d["total_investido"] for d in carteira.values())
+
+        def _mes_sort_key(item):
+            _, st = item
+            col = self.proventos_mes_sort_col
+            if col == "total_recebido":
+                return float(st.get("total", 0.0) or 0.0)
+            if col == "ativos_pagadores":
+                return len(st.get("ativos", set()))
+            if col == "yield_mes":
+                total_m = float(st.get("total", 0.0) or 0.0)
+                return (total_m / total_investido_carteira * 100.0) if total_investido_carteira > 0 else 0.0
+            return st.get("timestamp", 0)
+
+        meses_ordenados = sorted(stats_filtradas.items(), key=_mes_sort_key, reverse=self.proventos_mes_sort_reverse)
 
         for idx, (mes_ano, st) in enumerate(meses_ordenados):
             total_mes = st["total"]
@@ -2181,7 +2327,7 @@ class InvestApp(ctk.CTk):
         todos_pagamentos, _ = self._last_dividends_calc
         for p in todos_pagamentos:
             ticker_atual = _resolver_destino(str(p.get("ticker", "")))
-            totais[ticker_atual] = totais.get(ticker_atual, 0.0) + float(p.get("total", 0.0) or 0.0)
+            totais[ticker_atual] = totais.get(ticker_atual, 0.0) + float(p.get("total_liquido", p.get("total", 0.0)) or 0.0)
         return totais
 
     def _update_rentabilidade_view(self):

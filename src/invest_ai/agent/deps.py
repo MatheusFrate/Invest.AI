@@ -9,11 +9,17 @@ from typing import Dict, List, Optional, Tuple
 
 from invest_ai.config import DEFAULT_EXCEL_PATH, get_active_excel_path
 from invest_ai.core.engine import InvestmentEngine, Transaction
-from invest_ai.services.excel_handler import load_transactions_from_excel, save_transaction_to_excel
+from invest_ai.services.excel_handler import (
+    load_transactions_from_excel,
+    save_transaction_to_excel,
+    load_dividends_from_excel,
+    save_dividends_to_excel,
+)
 from invest_ai.services.dividends_service import (
     fetch_all_dividends,
     calculate_historical_dividends,
     get_dividends_for_ticker,
+    extrair_tickers_historicos,
 )
 
 
@@ -69,16 +75,29 @@ class InvestContext:
         if not self._carteira_carregada:
             self.carregar_dados()
 
-        if self._dividends_data is None:
-            tickers = list({tx.ticker.strip().upper() for tx in self.engine.transactions if tx.ticker})
+        if self._dividends_data is None and not force_refresh:
+            if self.excel_path and os.path.exists(self.excel_path):
+                salvos = load_dividends_from_excel(self.excel_path)
+                if salvos:
+                    self._dividends_data = salvos
+
+        if self._dividends_data is None or force_refresh:
+            tickers_hist = extrair_tickers_historicos(self.engine.transactions)
             posicoes = self.obter_posicoes_carteira()
-            tickers = list(set(tickers) | {t.strip().upper() for t in posicoes.keys() if t})
+            tickers = sorted(set(tickers_hist) | {t.strip().upper() for t in posicoes.keys() if t})
 
             if tickers:
                 try:
-                    self._dividends_data = fetch_all_dividends(tickers)
+                    fetched = fetch_all_dividends(tickers)
+                    if self.excel_path and os.path.exists(self.excel_path) and fetched:
+                        save_dividends_to_excel(fetched, self.excel_path)
+                        recarregados = load_dividends_from_excel(self.excel_path)
+                        self._dividends_data = recarregados if recarregados else fetched
+                    else:
+                        self._dividends_data = fetched
                 except Exception:
-                    self._dividends_data = {}
+                    if self._dividends_data is None:
+                        self._dividends_data = {}
             else:
                 self._dividends_data = {}
 

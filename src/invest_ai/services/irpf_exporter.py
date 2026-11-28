@@ -1,6 +1,7 @@
 """
 Gerador e exportador determinístico do Guia Anual de Declaração de IRPF em texto (.txt).
-Centraliza a formatação das fichas Bens e Direitos, Rendimentos Isentos e Renda Variável.
+Centraliza a formatação das fichas Bens e Direitos, Rendimentos Isentos,
+Rendimentos Sujeitos à Tributação Exclusiva/Definitiva (JCP) e Renda Variável.
 """
 
 from __future__ import annotations
@@ -79,7 +80,8 @@ def gerar_conteudo_guia_irpf_texto(context: InvestContext, ano: Optional[int] = 
 
     Inclui cabeçalho com Ano-Calendário e data de geração, além das seções:
     1. Ficha Bens e Direitos (Grupo, Código RFB, Situação 31/12/{ano-1}, 31/12/{ano} e Discriminação)
-    2. Ficha Rendimentos Isentos e Não Tributáveis (Dividendos vs. Rendimentos de FIIs)
+    2. Ficha Rendimentos Isentos e Não Tributáveis (Dividendos Código 09 vs. FIIs Código 26)
+    2.1. Ficha Rendimentos Sujeitos à Tributação Exclusiva/Definitiva (JCP Código 10, valor líquido)
     3. Aba Renda Variável (Resumo mensal, meses isentos, DARFs e prejuízo acumulado)
     """
     if ano is None or ano < 1900 or ano > 9999:
@@ -133,6 +135,8 @@ def gerar_conteudo_guia_irpf_texto(context: InvestContext, ano: Optional[int] = 
     sufixo_ano = f"/{ano}"
     pagamentos_ano = [p for p in all_payments if str(p.get("mes_ano", "")).endswith(sufixo_ano)]
 
+    jcp_acoes: Dict[str, Dict] = {}
+
     if not pagamentos_ano:
         linhas.append(
             f"• Nenhum provento registrado ou disponível para {ano} "
@@ -145,14 +149,39 @@ def gerar_conteudo_guia_irpf_texto(context: InvestContext, ano: Optional[int] = 
 
         for p in pagamentos_ano:
             tkr = str(p.get("ticker", "")).strip().upper()
-            val = float(p.get("total", 0.0))
+            tipo_prov = str(p.get("tipo_provento", "")).strip().lower()
+            val_liquido = float(p.get("total_liquido", p.get("total", 0.0)) or 0.0)
+            val_bruto = float(p.get("total_bruto", val_liquido) or 0.0)
+            val_irrf = float(p.get("total_irrf", 0.0) or 0.0)
+
+            if tipo_prov == "jcp":
+                if tkr not in jcp_acoes:
+                    jcp_acoes[tkr] = {
+                        "liquido": 0.0,
+                        "bruto": 0.0,
+                        "irrf": 0.0,
+                        "cnpj": str(p.get("cnpj_fonte", "") or ""),
+                        "empresa": str(p.get("empresa_fonte", "") or ""),
+                    }
+                jcp_acoes[tkr]["liquido"] += val_liquido
+                jcp_acoes[tkr]["bruto"] += val_bruto
+                jcp_acoes[tkr]["irrf"] += val_irrf
+                if not jcp_acoes[tkr]["cnpj"] and p.get("cnpj_fonte"):
+                    jcp_acoes[tkr]["cnpj"] = str(p.get("cnpj_fonte", "") or "")
+                if not jcp_acoes[tkr]["empresa"] and p.get("empresa_fonte"):
+                    jcp_acoes[tkr]["empresa"] = str(p.get("empresa_fonte", "") or "")
+                continue
+
             tipo = mapa_tipos.get(tkr, "ação")
             if tipo == "fii":
-                rendimentos_fiis[tkr] = rendimentos_fiis.get(tkr, 0.0) + val
+                rendimentos_fiis[tkr] = rendimentos_fiis.get(tkr, 0.0) + val_liquido
             elif tipo in ("ação", "acao"):
-                dividendos_acoes[tkr] = dividendos_acoes.get(tkr, 0.0) + val
+                dividendos_acoes[tkr] = dividendos_acoes.get(tkr, 0.0) + val_liquido
             else:
-                outros_proventos[tkr] = outros_proventos.get(tkr, 0.0) + val
+                outros_proventos[tkr] = outros_proventos.get(tkr, 0.0) + val_liquido
+
+        if not (dividendos_acoes or rendimentos_fiis or outros_proventos):
+            linhas.append(f"• Nenhum rendimento isento (dividendos ou FIIs) registrado em {ano}.")
 
         if dividendos_acoes:
             total_acoes = sum(dividendos_acoes.values())
@@ -175,6 +204,27 @@ def gerar_conteudo_guia_irpf_texto(context: InvestContext, ano: Optional[int] = 
             linhas.append(f"• Outros Proventos Isentos — Total: {_formatar_moeda(total_outros)}")
             for tkr, val in sorted(outros_proventos.items(), key=lambda x: x[1], reverse=True):
                 linhas.append(f"  - {tkr}: {_formatar_moeda(val)}")
+
+    # 2.1. Ficha Rendimentos Sujeitos à Tributação Exclusiva/Definitiva (JCP)
+    linhas.extend(["", f"2.1. FICHA RENDIMENTOS SUJEITOS À TRIBUTAÇÃO EXCLUSIVA/DEFINITIVA ({ano})"])
+    if jcp_acoes:
+        total_jcp_liq = sum(item["liquido"] for item in jcp_acoes.values())
+        linhas.append(
+            f"• Juros sobre Capital Próprio - JCP (Código 10 - Juros sobre capital próprio) — Total Líquido: {_formatar_moeda(total_jcp_liq)}"
+        )
+        for tkr, dados in sorted(jcp_acoes.items(), key=lambda x: x[1]["liquido"], reverse=True):
+            partes_fonte = [
+                p for p in (dados.get("empresa"), f"CNPJ {dados['cnpj']}" if dados.get("cnpj") else "") if p
+            ]
+            info_fonte = f" ({' - '.join(partes_fonte)})" if partes_fonte else ""
+            linhas.append(
+                f"  - {tkr}{info_fonte}: {_formatar_moeda(dados['liquido'])} "
+                f"(Bruto: {_formatar_moeda(dados['bruto'])} | IRRF 15% retido na fonte: {_formatar_moeda(dados['irrf'])})"
+            )
+    else:
+        linhas.append(
+            f"• Nenhum pagamento de JCP (Código 10 - Tributação Exclusiva/Definitiva) registrado em {ano}."
+        )
 
     # 3. Aba Renda Variável
     linhas.extend(["", f"3. ABA RENDA VARIÁVEL ({ano})"])

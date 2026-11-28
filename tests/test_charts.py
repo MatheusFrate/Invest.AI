@@ -397,3 +397,99 @@ def test_configure_treeview_style_removes_white_borders(monkeypatch):
         assert configured[sb]["bordercolor"] == "#0f172a"
 
 
+def test_proventos_tables_ordenacao_por_colunas():
+    from datetime import datetime
+    from unittest.mock import MagicMock
+    from invest_ai.ui import base_window
+
+    class FakeTree:
+        def __init__(self):
+            self.rows = []
+            self.headings = {}
+
+        def get_children(self):
+            return list(range(len(self.rows)))
+
+        def delete(self, item):
+            self.rows.clear()
+
+        def insert(self, parent, index, values=(), tags=()):
+            self.rows.append(values)
+
+        def heading(self, col, text=None, command=None):
+            if text is not None:
+                self.headings[col] = text
+
+    app = base_window.InvestApp.__new__(base_window.InvestApp)
+    app.engine = MagicMock()
+    app.engine.calculate.return_value = {"wallet": {"PETR4": {"total_investido": 1000.0}}}
+    app.proventos_filter_ano = "Todos"
+    app.proventos_mes_sort_col = "mes"
+    app.proventos_mes_sort_reverse = True
+    app.proventos_detalhe_sort_col = "data_pagamento"
+    app.proventos_detalhe_sort_reverse = True
+    app.tree_proventos_mes = FakeTree()
+    app.tree_proventos_detalhe = FakeTree()
+    app.card_total_proventos = MagicMock()
+    app.card_media_mensal = MagicMock()
+    app.card_yield_medio = MagicMock()
+    app._set_empty_state = MagicMock()
+    app._render_proventos_chart = MagicMock()
+    app._update_rentabilidade_view = MagicMock()
+
+    pagamentos = [
+        {
+            "data_pagamento": "10/01/2026",
+            "data_com": "20/12/2025",
+            "data": "10/01/2026",
+            "timestamp": int(datetime(2026, 1, 10).timestamp()),
+            "ticker": "PETR4",
+            "tipo_provento": "dividendo",
+            "qtd": 100.0,
+            "total_bruto": 50.0,
+            "total_irrf": 0.0,
+            "total_liquido": 50.0,
+            "total": 50.0,
+        },
+        {
+            "data_pagamento": "05/01/2026",
+            "data_com": "28/12/2025",
+            "data": "05/01/2026",
+            "timestamp": int(datetime(2026, 1, 5).timestamp()),
+            "ticker": "ITUB4",
+            "tipo_provento": "jcp",
+            "qtd": 10.0,
+            "total_bruto": 20.0,
+            "total_irrf": 3.0,
+            "total_liquido": 17.0,
+            "total": 17.0,
+        },
+    ]
+    stats = {
+        "01/2026": {"total": 67.0, "ativos": {"PETR4", "ITUB4"}, "timestamp": int(datetime(2026, 1, 10).timestamp())},
+        "12/2025": {"total": 120.0, "ativos": {"PETR4"}, "timestamp": int(datetime(2025, 12, 15).timestamp())},
+    }
+    app._last_dividends_calc = (pagamentos, stats)
+
+    # Clicar em Data Com ordena decrescente na 1a vez (28/12/2025 -> 20/12/2025)
+    app._sort_proventos_detalhe("data_com")
+    assert [r[2] for r in app.tree_proventos_detalhe.rows] == ["ITUB4", "PETR4"]
+    assert app.tree_proventos_detalhe.headings["data_com"].endswith("▼")
+
+    # Clicar novamente em Data Com inverte para crescente (20/12/2025 -> 28/12/2025)
+    app._sort_proventos_detalhe("data_com")
+    assert [r[2] for r in app.tree_proventos_detalhe.rows] == ["PETR4", "ITUB4"]
+    assert app.tree_proventos_detalhe.headings["data_com"].endswith("▲")
+
+    # Clicar em Ativo / Cota ordena alfabeticamente ascendente (ITUB4 -> PETR4)
+    app._sort_proventos_detalhe("ticker")
+    assert [r[2] for r in app.tree_proventos_detalhe.rows] == ["ITUB4", "PETR4"]
+    assert app.tree_proventos_detalhe.headings["ticker"].endswith("▲")
+
+    # Clicar em Total Recebido na tabela mensal ordena por valor (120 -> 67)
+    app._sort_proventos_mes("total_recebido")
+    assert [r[0] for r in app.tree_proventos_mes.rows] == ["12/2025", "01/2026"]
+    assert app.tree_proventos_mes.headings["total_recebido"].endswith("▼")
+
+
+

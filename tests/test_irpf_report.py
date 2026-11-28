@@ -293,3 +293,107 @@ def test_exportar_guia_irpf_txt_offline_sem_proventos(tmp_path):
     texto_lido = destino.read_text(encoding="utf-8")
     assert "HGLG11" in texto_lido
     assert "Nenhum provento registrado ou disponível para 2025" in texto_lido
+
+
+def test_guia_irpf_separa_dividendos_codigo_09_fiis_codigo_26_e_jcp_codigo_10():
+    """
+    Valida que o Guia Anual de IRPF separa corretamente:
+    - Dividendos de ações no Código 09 (Rendimentos Isentos)
+    - Rendimentos de FIIs no Código 26 (Rendimentos Isentos)
+    - JCP no Código 10 (Tributação Exclusiva/Definitiva) pelo valor líquido (R$ 0,17 para bruto R$ 0,20).
+    """
+    ctx = InvestContext(excel_path="nao_existe.xlsx")
+    ctx.engine.set_transactions([
+        Transaction(data="2025-01-10", ticker="PETR4", tipo_ativo="ação", operacao="compra", quantidade=10, valor_unitario=35.0),
+        Transaction(data="2025-01-10", ticker="MXRF11", tipo_ativo="fii", operacao="compra", quantidade=100, valor_unitario=10.0),
+        Transaction(data="2025-01-10", ticker="ITUB4", tipo_ativo="ação", operacao="compra", quantidade=1, valor_unitario=32.0),
+    ])
+    ctx._carteira_carregada = True
+    ctx.definir_dados_proventos({
+        "PETR4": [
+            {
+                "data": "20/06/2025",
+                "mes_ano": "06/2025",
+                "amount": 1.00,
+                "tipo_provento": "dividendo",
+                "timestamp": int(datetime(2025, 6, 20).timestamp()),
+                "dt": datetime(2025, 6, 20),
+            }
+        ],
+        "MXRF11": [
+            {
+                "data": "15/06/2025",
+                "mes_ano": "06/2025",
+                "amount": 0.12,
+                "tipo_provento": "rendimento",
+                "timestamp": int(datetime(2025, 6, 15).timestamp()),
+                "dt": datetime(2025, 6, 15),
+            }
+        ],
+        "ITUB4": [
+            {
+                "data": "01/12/2025",
+                "mes_ano": "12/2025",
+                "amount": 0.20,
+                "tipo_provento": "jcp",
+                "cnpj_fonte": "60.872.504/0001-23",
+                "empresa_fonte": "ITAU UNIBANCO HOLDING S.A.",
+                "timestamp": int(datetime(2025, 12, 1).timestamp()),
+                "dt": datetime(2025, 12, 1),
+            }
+        ],
+    })
+
+    conteudo = gerar_conteudo_guia_irpf_texto(ctx, 2025)
+
+    secao_isentos = conteudo.split("2. FICHA RENDIMENTOS ISENTOS E NÃO TRIBUTÁVEIS (2025)")[1].split(
+        "2.1. FICHA RENDIMENTOS SUJEITOS À TRIBUTAÇÃO EXCLUSIVA/DEFINITIVA (2025)"
+    )[0]
+    secao_exclusivos = conteudo.split(
+        "2.1. FICHA RENDIMENTOS SUJEITOS À TRIBUTAÇÃO EXCLUSIVA/DEFINITIVA (2025)"
+    )[1].split("3. ABA RENDA VARIÁVEL (2025)")[0]
+
+    # Isentos: PETR4 (Código 09) e MXRF11 (Código 26), sem misturar ITUB4
+    assert "Código 09" in secao_isentos
+    assert "PETR4: R$ 10,00" in secao_isentos
+    assert "Código 26" in secao_isentos
+    assert "MXRF11: R$ 12,00" in secao_isentos
+    assert "ITUB4" not in secao_isentos
+
+    # Exclusiva/Definitiva: ITUB4 (Código 10) com líquido R$ 0,17, bruto R$ 0,20 e IRRF R$ 0,03
+    assert "Código 10" in secao_exclusivos
+    assert "Total Líquido: R$ 0,17" in secao_exclusivos
+    assert "ITUB4 (ITAU UNIBANCO HOLDING S.A. - CNPJ 60.872.504/0001-23): R$ 0,17" in secao_exclusivos
+    assert "Bruto: R$ 0,20 | IRRF 15% retido na fonte: R$ 0,03" in secao_exclusivos
+
+
+def test_guia_irpf_respeita_data_com_e_data_pagamento_na_virada_de_ano():
+    """
+    Valida que provento com Data Com em 12/2025 e Data Pagamento em 01/2026
+    (com venda total na Data Ex em 12/2025) entra apenas no IRPF de 2026, e não em 2025.
+    """
+    ctx = InvestContext(excel_path="nao_existe.xlsx")
+    ctx.engine.set_transactions([
+        Transaction(data="05/12/2025", ticker="ITSA4", tipo_ativo="ação", operacao="compra", quantidade=100, valor_unitario=10.0),
+        Transaction(data="22/12/2025", ticker="ITSA4", tipo_ativo="ação", operacao="venda", quantidade=100, valor_unitario=11.0),
+    ])
+    ctx._carteira_carregada = True
+    ctx.definir_dados_proventos({
+        "ITSA4": [
+            {
+                "ticker": "ITSA4",
+                "data_com": "19/12/2025",
+                "data_pagamento": "08/01/2026",
+                "valor_bruto": 0.50,
+                "tipo_provento": "dividendo",
+            }
+        ]
+    })
+
+    guia_2025 = gerar_conteudo_guia_irpf_texto(ctx, 2025)
+    assert "Nenhum provento registrado ou disponível para 2025" in guia_2025
+    assert "ITSA4: R$ 50,00" not in guia_2025
+
+    guia_2026 = gerar_conteudo_guia_irpf_texto(ctx, 2026)
+    assert "2. FICHA RENDIMENTOS ISENTOS E NÃO TRIBUTÁVEIS (2026)" in guia_2026
+    assert "ITSA4: R$ 50,00" in guia_2026

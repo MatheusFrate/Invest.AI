@@ -14,12 +14,17 @@ from invest_ai.services.excel_handler import (
     delete_transaction_from_excel,
     load_paid_darfs,
     record_paid_darf,
+    load_dividends_from_excel,
+    save_dividends_to_excel,
 )
 from invest_ai.services.quotes_service import get_single_quote, fetch_all_quotes
 from invest_ai.services.dividends_service import (
+    ALIQUOTA_IRRF_JCP,
+    extrair_tickers_historicos,
     get_dividends_for_ticker,
     fetch_all_dividends,
     calculate_historical_dividends,
+    normalizar_evento_provento,
 )
 
 __all__ = [
@@ -34,9 +39,14 @@ __all__ = [
     "delete_transaction_from_excel",
     "load_paid_darfs",
     "record_paid_darf",
+    "load_dividends_from_excel",
+    "save_dividends_to_excel",
     "get_single_quote",
     "fetch_all_quotes",
+    "ALIQUOTA_IRRF_JCP",
+    "extrair_tickers_historicos",
     "get_dividends_for_ticker",
     "fetch_all_dividends",
     "calculate_historical_dividends",
+    "normalizar_evento_provento",
 ]

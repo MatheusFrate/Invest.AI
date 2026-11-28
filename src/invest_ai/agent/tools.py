@@ -9,7 +9,7 @@ from pydantic_ai import RunContext
 
 from invest_ai.agent.deps import InvestContext
 from invest_ai.services import quotes_service
-from invest_ai.services.dividends_service import parse_date
+from invest_ai.services.dividends_service import normalizar_evento_provento, parse_date
 
 
 def _formatar_moeda(val: float) -> str:
@@ -359,7 +359,10 @@ def calcular_yield_on_cost(ctx: RunContext[InvestContext], ticker: str) -> str:
         if dt and limite_12m <= dt <= ref_date:
             eventos_12m.append(d)
 
-    total_pago_por_cota = sum(d.get("amount", 0.0) for d in eventos_12m)
+    total_pago_por_cota = sum(
+        normalizar_evento_provento(d, clean_ticker)["valor_liquido"]
+        for d in eventos_12m
+    )
     yoc = (total_pago_por_cota / pm) * 100
 
     renda_anual_posicao = total_pago_por_cota * qtd
@@ -416,6 +419,8 @@ def gerar_guia_irpf(ctx: RunContext[InvestContext], ano: Optional[int] = None) -
     Gera o Guia completo para a Declaração Anual de Imposto de Renda (IRPF) referente ao ano-calendário informado.
     Se o ano não for informado (ou inválido), utiliza automaticamente o ano-calendário anterior ao atual.
     Calcula posições em 31/12 do ano anterior e do ano-base para a ficha Bens e Direitos (com textos de Discriminação prontos),
-    agrupa proventos isentos recebidos no ano e resume a aba Renda Variável mês a mês com prejuízos a compensar.
+    separa proventos isentos (Dividendos de Ações - Código 09 e Rendimentos de FIIs - Código 26) de JCP
+    (Rendimentos Sujeitos à Tributação Exclusiva/Definitiva - Código 10, pelo valor líquido após 15% de IRRF)
+    e resume a aba Renda Variável mês a mês com prejuízos a compensar.
     """
     return gerar_conteudo_guia_irpf_texto(ctx.deps, ano)
